@@ -12,6 +12,14 @@ enum Surface {
     case sphere(Frame, radius: Double)
     /// u goes around the axis, v around the tube.
     case torus(Frame, major: Double, minor: Double)
+    case bspline(BSplineSurface)
+
+    /// True when our (u, v) turn the other way than the file's, so that the file's sense of a
+    /// face has to be taken the other way round.
+    var reversesOrientation: Bool {
+        if case .bspline(let b) = self { return b.swapped }
+        return false
+    }
 
     var kind: String {
         switch self {
@@ -20,6 +28,7 @@ enum Surface {
         case .cone: "CONICAL_SURFACE"
         case .sphere: "SPHERICAL_SURFACE"
         case .torus: "TOROIDAL_SURFACE"
+        case .bspline: "B_SPLINE_SURFACE"
         }
     }
 
@@ -35,6 +44,8 @@ enum Surface {
             return f.origin + r * cos(uv.y) * (cos(uv.x) * f.x + sin(uv.x) * f.y) + r * sin(uv.y) * f.z
         case .torus(let f, let major, let minor):
             return f.origin + (major + minor * cos(uv.y)) * (cos(uv.x) * f.x + sin(uv.x) * f.y) + minor * sin(uv.y) * f.z
+        case .bspline(let b):
+            return b.point(uv)
         }
     }
 
@@ -53,12 +64,17 @@ enum Surface {
         case .torus(let f, let major, let minor):
             let n = cos(uv.y) * (cos(uv.x) * f.x + sin(uv.x) * f.y) + sin(uv.y) * f.z
             return major + minor * cos(uv.y) < 0 ? -n : n
+        case .bspline(let b):
+            return b.normal(uv)
         }
     }
 
     /// The parameters of a point on (or near) the surface. Angles come out in (-π, π].
-    func parameters(_ p: Vec3) -> Vec2 {
+    /// `seed`, the parameters of a point nearby, speeds up the search on B-spline surfaces.
+    func parameters(_ p: Vec3, seed: Vec2? = nil) -> Vec2 {
         switch self {
+        case .bspline(let b):
+            return b.parameters(p, seed: seed)
         case .plane(let f):
             let l = f.local(p)
             return Vec2(l.x, l.y)
@@ -79,12 +95,14 @@ enum Surface {
         switch self {
         case .plane: nil
         case .cylinder, .cone, .sphere, .torus: 2 * .pi
+        case .bspline(let b): b.uPeriod
         }
     }
 
     var vPeriod: Double? {
         switch self {
         case .torus: 2 * .pi
+        case .bspline(let b): b.vPeriod
         default: nil
         }
     }
@@ -99,6 +117,8 @@ enum Surface {
             guard abs(t) > 1e-12 else { return [] }
             let v = -r / t
             return [(v, f.origin + v * f.z)]
+        case .bspline(let b):
+            return b.poles
         default:
             return []
         }
@@ -113,7 +133,27 @@ enum Surface {
         case .cone(_, let r, let t): Vec2(max(abs(r + v * t), 1e-6), (1 + t * t).squareRoot())
         case .sphere(_, let r): Vec2(max(r * cos(v), r * 1e-3), r)
         case .torus(_, let major, let minor): Vec2(max(abs(major + minor * cos(v)), minor * 1e-3), minor)
+        case .bspline: Vec2(1, 1)
         }
+    }
+
+    /// The metric for a face whose boundary passes these parameters: on B-spline surfaces the
+    /// average lengths of the derivatives there.
+    func metric(for uvs: [Vec2]) -> Vec2 {
+        guard case .bspline(let b) = self else {
+            let v = uvs.isEmpty ? 0 : uvs.reduce(0) { $0 + $1.y } / Double(uvs.count)
+            return metric(at: v)
+        }
+        var su = 0.0, sv = 0.0, count = 0.0
+        let stride = max(1, uvs.count / 32)
+        for k in Swift.stride(from: 0, to: uvs.count, by: stride) {
+            let (du, dv) = b.derivatives(uvs[k])
+            su += length(du)
+            sv += length(dv)
+            count += 1
+        }
+        guard count > 0, su > 0, sv > 0 else { return Vec2(1, 1) }
+        return Vec2(su / count, sv / count)
     }
 
     /// Flat surfaces need no points inside their faces.

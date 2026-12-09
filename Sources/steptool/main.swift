@@ -77,7 +77,10 @@ switch command {
 case "mesh":
     let start = Date()
     do {
-        let model = try STEPReader.read(contentsOf: input)
+        var options = MeshOptions()
+        if let a = ProcessInfo.processInfo.environment["STEPMESH_ANGLE"].flatMap(Double.init) { options.angularDeflection = a }
+        if let d = ProcessInfo.processInfo.environment["STEPMESH_DEFLECTION"].flatMap(Double.init) { options.absoluteDeflection = d }
+        let model = try STEPReader.read(contentsOf: input, options: options)
         let m = Measures(model)
         print("faces \(model.report.meshedFaces)/\(model.report.faces), meshes \(model.meshes.count), triangles \(m.triangles)")
         print(String(format: "area %.4f mm², volume %.4f mm³, time %.1f ms", m.area, m.volume, Date().timeIntervalSince(start) * 1000))

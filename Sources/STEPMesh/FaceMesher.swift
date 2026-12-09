@@ -19,7 +19,8 @@ struct FaceMesher {
         case .success(let s): surface = s
         case .failure(let reason): return .failure(reason)
         }
-        let sameSense = face.bool(3)
+        // The face's sense, taken against our parameters (which may run the other way).
+        let sameSense = face.bool(3) != surface.reversesOrientation
 
         // The loops as points in 3D.
         var loops: [[Vec3]] = []
@@ -71,7 +72,7 @@ struct FaceMesher {
             guard let whole = wholeSurface(surface) else { return .failure(Unsupported("face without loops")) }
             rings = [whole]
         } else {
-            switch assemble(loops: loops, outer: outer, surface: surface, sameSense: sameSense) {
+            switch assemble(loops: loops, outer: outer, surface: surface, sameSense: sameSense, trace: Interpreter.traceFace == id) {
             case .success(let r): rings = r
             case .failure(let reason): return .failure(reason)
             }
@@ -81,9 +82,21 @@ struct FaceMesher {
         var positions: [Vec3] = []
         var uvs: [Vec2] = []
         var ringIndices: [[Int]] = []
-        var vSum = 0.0, vCount = 0.0
-        for ring in rings { for point in ring { vSum += point.uv.y; vCount += 1 } }
-        let metric = surface.metric(at: vCount > 0 ? vSum / vCount : 0)
+        var metric = surface.metric(for: rings.flatMap { $0.map(\.uv) })
+        var gridSpacing: Vec2?
+        if case .bspline(let b) = surface, let spacing = bsplineSpacing(b, rings: rings, metric: metric) {
+            // Triangulate where the spacing the surface needs is the same both ways: a thin
+            // wire wants points close around it and far apart along it.
+            // Stretched at most so far that the triangulation stays well conditioned.
+            var m = Vec2(1 / spacing.x, 1 / spacing.y)
+            let ratio = max(m.x, m.y) / min(m.x, m.y)
+            let limit = 10_000.0
+            if ratio > limit {
+                if m.x > m.y { m.x = m.y * limit } else { m.y = m.x * limit }
+            }
+            gridSpacing = spacing
+            metric = m
+        }
         for ring in rings {
             var indices: [Int] = []
             for point in ring {
@@ -95,7 +108,7 @@ struct FaceMesher {
             ringIndices.append(indices)
         }
         // Points inside the face on a grid as fine as the surface's curvature asks for.
-        let grid = gridPoints(rings: rings, surface: surface, metric: metric)
+        let grid = gridPoints(rings: rings, surface: surface, metric: metric, spacing: gridSpacing)
         if Interpreter.debug { FileHandle.standardError.write("  face #\(id): \(points.count) boundary points, \(grid.count) grid points\n".data(using: .utf8)!) }
         for uv in grid {
             points.append(uv * metric)
@@ -116,6 +129,7 @@ struct FaceMesher {
         }
         let maxAngle = interpreter.options.angularDeflection
         let poleValues = surface.poles.map(\.v)
+        let traceRefine = Interpreter.traceFace == id
         let refine: ((Vec2, Vec2) -> Vec2?)? = surface.isFlat ? nil : { a, b in
             // Too long when the middle of the chord is too far from the surface, or the
             // surface turns too much between its ends. Then split it in the middle.
@@ -132,6 +146,7 @@ struct FaceMesher {
             let deviation = distance((pa + pb) / 2, pm)
             let turn = acos(max(-1, min(1, dot(surface.normal(ua), surface.normal(ub)))))
             guard deviation > tolerance || (turn > maxAngle && distance(pa, pb) > tolerance) else { return nil }
+            if traceRefine { FileHandle.standardError.write("    split \(ua) \(ub) dev \(deviation) turn \(turn) len \(distance(pa, pb))\n".data(using: .utf8)!) }
             return um * metric
         }
         let result = Triangulator.triangulate(points: points, rings: ringIndices, refine: refine)
@@ -203,15 +218,18 @@ struct FaceMesher {
 
     /// Grid points strictly inside the rings, away from their edges, on surfaces curved both
     /// ways. Surfaces straight along v (cylinders, cones) need none: refining edges is enough.
-    private func gridPoints(rings: [[RingPoint]], surface: Surface, metric: Vec2) -> [Vec2] {
-        let du: Double, dv: Double
+    private func gridPoints(rings: [[RingPoint]], surface: Surface, metric: Vec2, spacing: Vec2?) -> [Vec2] {
+        let wantedU: Double, wantedV: Double
         switch surface {
+        case _ where spacing != nil:
+            wantedU = spacing!.x
+            wantedV = spacing!.y
         case .sphere(_, let r):
-            du = step(radius: r)
-            dv = du
+            wantedU = step(radius: r)
+            wantedV = wantedU
         case .torus(_, let major, let minor):
-            du = step(radius: major + minor)
-            dv = step(radius: minor)
+            wantedU = step(radius: major + minor)
+            wantedV = step(radius: minor)
         default:
             return []
         }
@@ -225,7 +243,14 @@ struct FaceMesher {
                 high = pointwiseMax(high, a)
             }
         }
-        let columns = Int(((high.x - low.x) / du).rounded(.up)), rows = Int(((high.y - low.y) / dv).rounded(.up))
+        var columns = Int(((high.x - low.x) / wantedU).rounded(.up)), rows = Int(((high.y - low.y) / wantedV).rounded(.up))
+        if columns * rows > 4000 {
+            // Coarser than asked: refinement fills in where needed.
+            let f = (Double(columns * rows) / 4000).squareRoot()
+            columns = max(2, Int(Double(columns) / f))
+            rows = max(2, Int(Double(rows) / f))
+        }
+        let du = (high.x - low.x) / Double(columns), dv = (high.y - low.y) / Double(rows)
         // The edge-distance test costs cells × segments: skip the grid where that grows too
         // large; refining edges still follows the surface there.
         guard columns >= 2, rows >= 2, columns * rows < 200_000,
@@ -258,6 +283,63 @@ struct FaceMesher {
         return out
     }
 
+    /// The spacing in (u, v) a B-spline face needs each way: the arc a facet may span on a
+    /// typical radius of curvature along u and along v, found between samples over the face.
+    /// Nil where the face is flat both ways.
+    private func bsplineSpacing(_ b: BSplineSurface, rings: [[RingPoint]], metric: Vec2) -> Vec2? {
+        var low = Vec2(repeating: .infinity), high = Vec2(repeating: -.infinity)
+        for ring in rings { for p in ring { low = pointwiseMin(low, p.uv); high = pointwiseMax(high, p.uv) } }
+        guard low.x < high.x, low.y < high.y else { return nil }
+        // Two samples per knot span at least, so that a long coiled surface is not sampled
+        // between its turns.
+        let uSpans = Double(b.uCount - b.uDegree) * min(1, (high.x - low.x) / (b.uRange.upperBound - b.uRange.lowerBound))
+        let vSpans = Double(b.vCount - b.vDegree) * min(1, (high.y - low.y) / (b.vRange.upperBound - b.vRange.lowerBound))
+        let nu = min(64, max(8, Int((uSpans * 2).rounded(.up))))
+        let nv = min(64, max(8, Int((vSpans * 2).rounded(.up))))
+        var points: [[Vec3]] = []
+        var normals: [[Vec3]] = []
+        for i in 0...nu {
+            var prow: [Vec3] = [], nrow: [Vec3] = []
+            for j in 0...nv {
+                let uv = low + (high - low) * Vec2(Double(i) / Double(nu), Double(j) / Double(nv))
+                prow.append(b.point(uv))
+                nrow.append(b.normal(uv))
+            }
+            points.append(prow)
+            normals.append(nrow)
+        }
+        // Per direction: parameter per length there, and the radius of the bend.
+        func typical(_ di: Int, _ dj: Int) -> (radius: Double, parameterPerLength: Double)? {
+            var radii: [Double] = []
+            var rates: [Double] = []
+            let dp = di == 1 ? (high.x - low.x) / Double(nu) : (high.y - low.y) / Double(nv)
+            for i in 0...nu {
+                for j in 0...nv where i + di <= nu && j + dj <= nv {
+                    let d = distance(points[i][j], points[i + di][j + dj])
+                    guard d > 0 else { continue }
+                    rates.append(dp / d)
+                    let angle = acos(max(-1, min(1, dot(normals[i][j], normals[i + di][j + dj]))))
+                    if angle > 1e-6 { radii.append(d / angle) }
+                }
+            }
+            guard !rates.isEmpty else { return nil }
+            rates.sort()
+            radii.sort()
+            // A typical bend, not the tightest: refinement adds points where the face bends more.
+            let radius = radii.count >= 4 ? max(radii[radii.count / 4], tolerance) : .infinity
+            return (radius, rates[rates.count / 2])
+        }
+        guard let along = typical(1, 0), let across = typical(0, 1) else { return nil }
+        if along.radius == .infinity && across.radius == .infinity { return nil }
+        func spacing(_ t: (radius: Double, parameterPerLength: Double), extent: Double) -> Double {
+            guard t.radius.isFinite else { return extent }
+            return min(extent, step(radius: t.radius) * t.radius * t.parameterPerLength)
+        }
+        let su = spacing(along, extent: high.x - low.x), sv = spacing(across, extent: high.y - low.y)
+        guard su > 0, sv > 0, su.isFinite, sv.isFinite else { return nil }
+        return Vec2(su, sv)
+    }
+
     private func isNear(_ p: Vec2, _ segments: [(Vec2, Vec2)], metric: Vec2, margin: Double) -> Bool {
         let q = p * metric
         for (a, b) in segments {
@@ -278,7 +360,7 @@ struct FaceMesher {
 
     /// Maps the loops into (u, v). On surfaces that close around, loops are unwrapped; loops
     /// that go once around are cut at a seam and joined with each other or with a pole.
-    private func assemble(loops: [[Vec3]], outer: Int?, surface: Surface, sameSense: Bool) -> Result<[[RingPoint]], Unsupported> {
+    private func assemble(loops: [[Vec3]], outer: Int?, surface: Surface, sameSense: Bool, trace: Bool = false) -> Result<[[RingPoint]], Unsupported> {
         // Parameters, with points on a pole spread along the pole between their neighbours.
         let poles = surface.poles
         let poleTolerance = max(tolerance * 1e-2, 1e-9)
@@ -287,7 +369,14 @@ struct FaceMesher {
         var poleJumps: [Int?] = []
         for loop in loops {
             let n = loop.count
-            let raw = loop.map { surface.parameters($0) }
+            // Each point's parameters seed the search for the next one.
+            var raw: [Vec2] = []
+            raw.reserveCapacity(n)
+            for p in loop { raw.append(surface.parameters(p, seed: raw.last)) }
+            if trace {
+                let residuals = zip(loop, raw).map { distance(surface.point($1), $0) }
+                FileHandle.standardError.write("  projection residual max \(residuals.max() ?? 0) at \(residuals.firstIndex(of: residuals.max() ?? 0) ?? -1) of \(n)\n".data(using: .utf8)!)
+            }
             let pole: [Int?] = loop.map { p in poles.indices.first { distance(p, poles[$0].point) < poleTolerance } }
             if pole.allSatisfy({ $0 != nil }) { continue }
             var ring: [RingPoint] = []
@@ -325,6 +414,19 @@ struct FaceMesher {
                 }
             }
             if let period = surface.vPeriod { vTurns[i] = unwrap(&rings[i], axis: 1, period: period) }
+        }
+        if trace {
+            if case .bspline(let b) = surface {
+                FileHandle.standardError.write("  bspline u \(b.uRange) v \(b.vRange) periods \(String(describing: b.uPeriod)) \(String(describing: b.vPeriod)) poles \(b.poles.map(\.v)) swapped \(b.swapped)\n".data(using: .utf8)!)
+                for v in stride(from: b.vRange.lowerBound, through: b.vRange.upperBound, by: (b.vRange.upperBound - b.vRange.lowerBound) / 4) {
+                    let row = stride(from: b.uRange.lowerBound, through: b.uRange.upperBound, by: (b.uRange.upperBound - b.uRange.lowerBound) / 4).map { b.point(Vec2($0, v)) }
+                    FileHandle.standardError.write("   v \(v): \(row.map { "(\(String(format: "%.3f,%.3f,%.3f", $0.x, $0.y, $0.z)))" }.joined(separator: " "))\n".data(using: .utf8)!)
+                }
+            }
+            for (i, ring) in rings.enumerated() {
+                let us = ring.map(\.uv.x), vs = ring.map(\.uv.y)
+                FileHandle.standardError.write("  loop \(i): \(ring.count) points, u \(us.min()!)…\(us.max()!) v \(vs.min()!)…\(vs.max()!) turns \(uTurns[i]) \(vTurns[i])\n".data(using: .utf8)!)
+            }
         }
         let aroundU = surface.uPeriod.map { p in uTurns.contains { abs($0) > p / 2 } } ?? false
         let aroundV = surface.vPeriod.map { p in vTurns.contains { abs($0) > p / 2 } } ?? false
@@ -389,6 +491,15 @@ struct FaceMesher {
     private func closeAround(_ rings: [[RingPoint]], turns: [Double], period: Double, otherPeriod: Double?, poles: [Double],
                              interiorLeft: Bool, surface: Surface, swapped: Bool) -> Result<[[RingPoint]], Unsupported> {
         let pointAt: (Vec2) -> Vec3 = { uv in surface.point(swapped ? Vec2(uv.y, uv.x) : uv) }
+        // On B-spline surfaces, lines through (u, v) start with two pieces per knot span crossed.
+        let pieces: (Vec2, Vec2) -> Int = { a, b in
+            guard case .bspline(let s) = surface else { return 1 }
+            let d = swapped ? Vec2(abs(b.y - a.y), abs(b.x - a.x)) : Vec2(abs(b.x - a.x), abs(b.y - a.y))
+            let spanU = (s.uRange.upperBound - s.uRange.lowerBound) / Double(s.uCount - s.uDegree)
+            let spanV = (s.vRange.upperBound - s.vRange.lowerBound) / Double(s.vCount - s.vDegree)
+            let n = 2 * (d.x / spanU + d.y / spanV)
+            return n.isFinite ? max(1, min(512, Int(n.rounded(.up)))) : 1
+        }
         let wrapping = turns.indices.filter { abs(turns[$0]) > period / 2 }
         let plain = turns.indices.filter { abs(turns[$0]) <= period / 2 }
 
@@ -423,9 +534,11 @@ struct FaceMesher {
                 chains[1] = shifted(chains[1], axis: 1, by: -(d / otherPeriod).rounded() * otherPeriod)
             }
             ring = chains[0]
-            ring += seamPoints(from: chains[0][chains[0].count - 1].uv, to: chains[1][0].uv, pointAt: pointAt)
+            let a0 = chains[0][chains[0].count - 1].uv, b0 = chains[1][0].uv
+            ring += seamPoints(from: a0, to: b0, pointAt: pointAt, pieces: pieces(a0, b0))
             ring += chains[1]
-            ring += seamPoints(from: chains[1][chains[1].count - 1].uv, to: chains[0][0].uv, pointAt: pointAt)
+            let a1 = chains[1][chains[1].count - 1].uv, b1 = chains[0][0].uv
+            ring += seamPoints(from: a1, to: b1, pointAt: pointAt, pieces: pieces(a1, b1))
         case 1:
             let chain = chains[0]
             let above = increasing(chain) == interiorLeft
@@ -437,9 +550,9 @@ struct FaceMesher {
             let first = chain[0].uv, last = chain[chain.count - 1].uv
             let a = Vec2(last.x, pole), b = Vec2(first.x, pole)
             ring = chain
-            ring += seamPoints(from: last, to: a, pointAt: pointAt)
+            ring += seamPoints(from: last, to: a, pointAt: pointAt, pieces: pieces(last, a))
             ring += polePoints(from: a, to: b, pointAt: pointAt)
-            ring += seamPoints(from: b, to: first, pointAt: pointAt)
+            ring += seamPoints(from: b, to: first, pointAt: pointAt, pieces: pieces(b, first))
         default:
             return .failure(Unsupported("\(chains.count) loops around \(surface.kind)"))
         }
@@ -492,7 +605,19 @@ struct FaceMesher {
 
     /// Points strictly between a and b along a straight line in (u, v), as many as the surface
     /// needs there to stay within tolerance.
-    private func seamPoints(from a: Vec2, to b: Vec2, pointAt: (Vec2) -> Vec3) -> [RingPoint] {
+    private func seamPoints(from a: Vec2, to b: Vec2, pointAt: (Vec2) -> Vec3, pieces: Int = 1) -> [RingPoint] {
+        if pieces > 1 {
+            // Cut into pieces first: a long line on a coiled surface can have its middle on
+            // the chord between its ends, and would never be split.
+            var out: [RingPoint] = []
+            for k in 0..<pieces {
+                let pa = a + (b - a) * (Double(k) / Double(pieces))
+                let pb = a + (b - a) * (Double(k + 1) / Double(pieces))
+                if k > 0 { out.append(RingPoint(uv: pa, p: pointAt(pa))) }
+                out += seamPoints(from: pa, to: pb, pointAt: pointAt)
+            }
+            return out
+        }
         var out: [RingPoint] = []
         func split(_ ua: Vec2, _ pa: Vec3, _ ub: Vec2, _ pb: Vec3, _ depth: Int) {
             guard depth < 10 else { return }
@@ -525,12 +650,15 @@ struct FaceMesher {
         switch surface {
         case .sphere: corners = [Vec2(0, -.pi / 2), Vec2(2 * .pi, -.pi / 2), Vec2(2 * .pi, .pi / 2), Vec2(0, .pi / 2)]
         case .torus: corners = [Vec2(0, 0), Vec2(2 * .pi, 0), Vec2(2 * .pi, 2 * .pi), Vec2(0, 2 * .pi)]
+        case .bspline(let b):
+            let u = b.uRange, v = b.vRange
+            corners = [Vec2(u.lowerBound, v.lowerBound), Vec2(u.upperBound, v.lowerBound), Vec2(u.upperBound, v.upperBound), Vec2(u.lowerBound, v.upperBound)]
         default: return nil
         }
         var ring: [RingPoint] = []
         for k in 0..<4 {
             let a = corners[k], b = corners[(k + 1) % 4]
-            if case .sphere = surface, a.y == b.y {
+            if a.y == b.y, surface.poles.contains(where: { $0.v == a.y }) {
                 ring += polePoints(from: a, to: b, pointAt: pointAt).dropLast()
             } else {
                 ring.append(RingPoint(uv: a, p: pointAt(a)))

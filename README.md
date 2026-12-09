@@ -19,7 +19,7 @@ Early, and growing in stages. What it reads today:
 | | Supported | Planned |
 |---|---|---|
 | Shapes | `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `SHELL_BASED_SURFACE_MODEL`, `MAPPED_ITEM` | tessellated shapes (AP242) |
-| Surfaces | plane, cylinder, cone, sphere, torus | B-spline (rational too); surfaces of revolution and extrusion |
+| Surfaces | plane, cylinder, cone, sphere, torus, B-spline (rational too) | surfaces of revolution and extrusion |
 | Curves | line, circle, ellipse, hyperbola, parabola, B-spline (rational too) | |
 | Structure | assemblies (`NEXT_ASSEMBLY_USAGE_OCCURRENCE`), styles, length and angle units | |
 
@@ -35,15 +35,17 @@ The yardstick is the 3D library of [KiCad](https://www.kicad.org) 10.0.8: 7,256 
 |---|---|---|
 | 1 (done) | plane and cylinder; line, circle, ellipse, B-spline curves | 54.0 % |
 | 2 (done) | cone, sphere, torus; hyperbola, parabola | 80.1 % |
-| 3 | B-spline surfaces | about 89.5 % |
-| 4 | rational B-spline surfaces, surfaces of revolution and extrusion | 100 % |
+| 3 (done) | B-spline surfaces, rational ones too | 91.4 % |
+| 4 | surfaces of revolution and extrusion | 100 % |
 
-Today 98.9 % of all faces in the library are meshed. For the 5,813 files read completely,
-STEPMesh's meshes match OpenCascade's: the surface area differs by less than 1 % in 5,741
-files and by less than 2 % in all but three. In those three, OpenCascade is the one that is
-wrong: it leaves out the lid of two inductors and fills a hole in an LED's flange. STEPMesh
-makes slightly fewer triangles than OpenCascade (26.5 against 28.1 million) in about a third of
-the time. See `Tools/occt-reference` for the comparison.
+Today 99.8 % of all faces in the library are meshed. For the 6,633 files read completely,
+STEPMesh's meshes match OpenCascade's: the surface area differs by less than 1 % in 6,530 files
+and by less than 2 % in all but eight. In four of those, OpenCascade is the one that is wrong:
+it leaves out the lid of two inductors and a face of another, and fills a hole in an LED's
+flange. The others are fine threads, a fifth of a millimetre deep on parts two centimetres
+long, which the default tolerance renders coarsely; their volume still matches. STEPMesh makes
+fewer triangles than OpenCascade (32.5 against 34.0 million) in about a third of the time. See
+`Tools/occt-reference` for the comparison.
 
 Files of unknown origin are safe to read: nesting, sizes and counts are limited, and broken
 geometry is reported per face instead of stopping the reader.
@@ -80,7 +82,8 @@ swift run -c release steptool mesh part.step -o part.obj   # mesh one file, writ
 swift run -c release steptool survey <folder> -o out.jsonl # read every file below a folder
 ```
 
-`STEPMESH_DEBUG=1` names faces that could not be meshed, with the reason.
+`STEPMESH_DEBUG=1` names faces that could not be meshed, with the reason; `STEPMESH_TRACE_FACE=<id>`
+traces how one face is mapped and triangulated.
 
 ## How it works
 
@@ -91,7 +94,8 @@ swift run -c release steptool survey <folder> -o out.jsonl # read every file bel
    and the mesh stays closed.
 4. `FaceMesher.swift` maps a face's loops into the surface's (u, v) parameters, unwrapping and
    cutting loops on surfaces that close around.
-5. `Triangulator.swift` triangulates the region (constrained Delaunay, with boundary crossings
+5. `BSplineSurface.swift` evaluates B-spline surfaces and finds the parameters of points on them.
+6. `Triangulator.swift` triangulates the region (constrained Delaunay, with boundary crossings
    resolved) and adds points inside until the facets are within tolerance of the surface.
 
 ## Contributing

@@ -173,9 +173,36 @@ def torus(major=10.0, minor=3.0):
     return w.finish([face], "torus")
 
 
+def nurbs_cylinder(radius=5.0, height=20.0):
+    """A cylinder whose side is an exact rational B-spline (a NURBS circle swept up), closed
+    around, between two discs."""
+    w = Writer()
+    bottom, top = (0, 0, 0), (0, 0, height)
+    vb, vt = w.vertex((radius, 0, 0)), w.vertex((radius, 0, height))
+    cb = w.circle_edge(vb, bottom, (0, 0, 1), (1, 0, 0), radius)
+    ct = w.circle_edge(vt, top, (0, 0, 1), (1, 0, 0), radius)
+    ring = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    h = math.sqrt(2) / 2
+    weights = [1, h, 1, h, 1, h, 1, h, 1]
+    rows = []
+    for x, y in ring:
+        rows.append("(" + ",".join(w.point((radius * x, radius * y, z)) for z in (0, height)) + ")")
+    weight_rows = ",".join(f"({wt},{wt})" for wt in weights)
+    surface = w.add(
+        f"( BOUNDED_SURFACE() B_SPLINE_SURFACE(2,1,({','.join(rows)}),.UNSPECIFIED.,.T.,.F.,.F.) "
+        f"B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.) "
+        f"GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({weight_rows})) "
+        f"REPRESENTATION_ITEM('') SURFACE() )")
+    side = w.face([w.loop([(cb, True)]), w.loop([(ct, False)], outer=False)], surface)
+    bottom_face = w.face([w.loop([(cb, False)])], w.add(f"PLANE('',{w.placement(bottom, (0, 0, -1), (1, 0, 0))})"))
+    top_face = w.face([w.loop([(ct, True)])], w.add(f"PLANE('',{w.placement(top)})"))
+    return w.finish([side, bottom_face, top_face], "nurbs-cylinder")
+
+
 os.makedirs(OUT, exist_ok=True)
 for name, text in [("cube.step", cube()), ("cylinder-seam.step", cylinder(True)), ("cylinder-two-circles.step", cylinder(False)),
-                   ("hemisphere.step", hemisphere()), ("cone.step", cone()), ("torus.step", torus())]:
+                   ("hemisphere.step", hemisphere()), ("cone.step", cone()), ("torus.step", torus()),
+                   ("nurbs-cylinder.step", nurbs_cylinder())]:
     with open(os.path.join(OUT, name), "w") as fh:
         fh.write(text)
     print("wrote", name)

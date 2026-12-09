@@ -36,6 +36,7 @@ struct Triangulator {
 
     private var added: [Added] = []
     private var origin = Vec2.zero
+    private var lastRejection = 0
     private var scale = 1.0
 
     /// Triangulates the inside of the rings. Points closer than a billionth of the extent are
@@ -230,6 +231,8 @@ struct Triangulator {
             if Interpreter.debug { FileHandle.standardError.write("  refine round: \(splits.count) splits, \(vertices.count / 3) triangles\n".data(using: .utf8)!) }
             if splits.isEmpty { return }
             var insertedAny = false
+            var outsideCount = 0, onFixed = 0, coincident = 0, inserted = 0
+            defer { if Interpreter.debug { FileHandle.standardError.write("    inserted \(inserted), outside \(outsideCount), on border \(onFixed), coincident \(coincident)\n".data(using: .utf8)!) } }
             for (a, b, m) in splits {
                 guard budget > 0 else { return }
                 let p = px.count
@@ -239,9 +242,17 @@ struct Triangulator {
                 py.append(local.y)
                 vertexTriangle.append(-1)
                 // Points that would land outside the region, or on its border, are left out.
-                if insert(p, avoidFixed: true, inside: inside) == nil, vertexTriangle[p] >= 0 {
+                let result = insert(p, avoidFixed: true, inside: inside)
+                if result == nil, vertexTriangle[p] >= 0 {
                     insertedAny = true
                     budget -= 1
+                    inserted += 1
+                } else if result != nil {
+                    coincident += 1
+                } else if lastRejection == 1 {
+                    outsideCount += 1
+                } else {
+                    onFixed += 1
                 }
                 // Inserted or not, the point keeps its number.
                 added.append(Added(a: a, b: b, t: 0, refinement: true, position: m))
@@ -286,7 +297,8 @@ struct Triangulator {
             }
             break
         }
-        if let inside, t < inside.count, !inside[t] { return nil }
+        if let inside, t < inside.count, !inside[t] { lastRejection = 1; return nil }
+        lastRejection = 2
         // Coincides with a vertex?
         for i in 0..<3 {
             let w = v(t, i)

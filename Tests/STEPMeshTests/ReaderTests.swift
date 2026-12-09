@@ -46,7 +46,7 @@ private func fixture(_ name: String) throws -> STEPModel {
         #expect(top.normals.allSatisfy { $0 == SIMD3<Float>(0, 0, 1) })
     }
 
-    @Test(arguments: ["cylinder-seam", "cylinder-two-circles"])
+    @Test(arguments: ["cylinder-seam", "cylinder-two-circles", "nurbs-cylinder"])
     func cylinder(name: String) throws {
         let model = try fixture(name)
         #expect(model.report.isComplete)

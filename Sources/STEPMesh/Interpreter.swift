@@ -8,6 +8,8 @@ final class Interpreter {
 
     /// Millimetres per file length unit.
     private(set) var lengthScale = 1.0
+    /// The diagonal of the model's box, in file units.
+    private(set) var modelSize = 0.0
     /// Radians per file plane angle unit.
     private(set) var angleScale = 1.0
     /// Chordal tolerance in file units.
@@ -25,6 +27,8 @@ final class Interpreter {
     /// Limits against files that would make the work explode.
     static let maximumPlacements = 100_000
     static let maximumFaces = 5_000_000
+    /// STEPMESH_TRACE_FACE=<id> traces how one face is meshed.
+    static let traceFace = ProcessInfo.processInfo.environment["STEPMESH_TRACE_FACE"].flatMap { Int($0) }
     static let debugAreas = ProcessInfo.processInfo.environment["STEPMESH_AREAS"] != nil
 
     init(file: Part21File, options: MeshOptions) {
@@ -181,6 +185,7 @@ final class Interpreter {
         // Never finer than a micrometre: a tolerance of nothing would cut curves without end.
         let vertexDiagonal = vertexLow.x <= vertexHigh.x ? length(vertexHigh - vertexLow) : 0
         let diagonal = vertexDiagonal > 0 ? vertexDiagonal : length(high - low)
+        modelSize = diagonal
         return max(diagonal * options.relativeDeflection, 0.001 / lengthScale)
     }
 
@@ -516,13 +521,34 @@ final class Interpreter {
         return .success(.bspline(curve))
     }
 
+    private var surfaceCache: [Int: Result<Surface, Unsupported>] = [:]
+
     func surface(_ id: Int?) -> Result<Surface, Unsupported> {
-        guard let id, let instance = file[id] else { return .failure(Unsupported("missing surface")) }
+        guard let id else { return .failure(Unsupported("missing surface")) }
+        if let cached = surfaceCache[id] { return cached }
+        let result = makeSurface(id)
+        surfaceCache[id] = result
+        return result
+    }
+
+    private func makeSurface(_ id: Int) -> Result<Surface, Unsupported> {
+        guard let instance = file[id] else { return .failure(Unsupported("missing surface")) }
         if instance.isComplex {
-            return .failure(Unsupported("surface " + (instance.has("B_SPLINE_SURFACE") ? "B_SPLINE_SURFACE (rational)" : instance.name)))
+            guard let b = instance.record("B_SPLINE_SURFACE"), let k = instance.record("B_SPLINE_SURFACE_WITH_KNOTS") else {
+                return .failure(Unsupported("surface " + instance.records.map(\.name).joined(separator: "+")))
+            }
+            let weights = instance.record("RATIONAL_B_SPLINE_SURFACE").map { r in r.list(0).map { item -> [Double] in
+                if case .list(let row) = item { return row.compactMap(\.number) }
+                return []
+            } }
+            return bsplineSurface(uDegree: b.integer(0), vDegree: b.integer(1), grid: b.list(2), weights: weights,
+                                  uMultiplicities: k.integers(0), vMultiplicities: k.integers(1), uKnots: k.numbers(2), vKnots: k.numbers(3))
         }
         let r = instance.records[0]
         switch r.name {
+        case "B_SPLINE_SURFACE_WITH_KNOTS":
+            return bsplineSurface(uDegree: r.integer(1), vDegree: r.integer(2), grid: r.list(3), weights: nil,
+                                  uMultiplicities: r.integers(8), vMultiplicities: r.integers(9), uKnots: r.numbers(10), vKnots: r.numbers(11))
         case "PLANE":
             guard let frame = placement(r.reference(1)) else { return .failure(Unsupported("bad PLANE")) }
             return .success(.plane(frame))
@@ -556,6 +582,29 @@ final class Interpreter {
         }
     }
 
+    private func bsplineSurface(uDegree: Int?, vDegree: Int?, grid: [Parameter], weights: [[Double]]?,
+                                uMultiplicities: [Int]?, vMultiplicities: [Int]?, uKnots: [Double], vKnots: [Double]) -> Result<Surface, Unsupported> {
+        guard let uDegree, let vDegree, let uMultiplicities, let vMultiplicities, grid.count <= 100_000 else {
+            return .failure(Unsupported("bad B-spline surface"))
+        }
+        var rows: [[Vec3]] = []
+        for item in grid {
+            guard case .list(let row) = item, row.count <= 100_000 else { return .failure(Unsupported("bad B-spline surface")) }
+            var points: [Vec3] = []
+            for entry in row {
+                guard case .reference(let id) = entry, let p = point(id) else { return .failure(Unsupported("bad B-spline surface")) }
+                points.append(p)
+            }
+            rows.append(points)
+        }
+        guard let surface = BSplineSurface(uDegree: uDegree, vDegree: vDegree, grid: rows, weights: weights,
+                                           uMultiplicities: uMultiplicities, vMultiplicities: vMultiplicities,
+                                           uKnots: uKnots, vKnots: vKnots) else {
+            return .failure(Unsupported("bad B-spline surface"))
+        }
+        return .success(.bspline(surface))
+    }
+
     /// The points of an edge from its first vertex to its second, cached per edge.
     func edgePoints(_ id: Int) -> Result<[Vec3], Unsupported> {
         if let cached = edgeCache[id] {
@@ -582,9 +631,25 @@ final class Interpreter {
         case .failure(let reason):
             return .failure(reason)
         case .success(let curve):
-            let points = curve.sample(from: start, to: end, closed: closed, forward: r.bool(4), tolerance: tolerance, angle: options.angularDeflection)
+            var points = curve.sample(from: start, to: end, closed: closed, forward: r.bool(4), tolerance: tolerance, angle: options.angularDeflection)
+            // An arc of a huge circle that reaches far beyond the model was meant the short way
+            // round: some files give such nearly straight edges the wrong sense.
+            if !closed, modelSize > 0, case .circle = curve, extent(points) > 5 * modelSize {
+                points = curve.sample(from: start, to: end, closed: false, forward: !r.bool(4), tolerance: tolerance, angle: options.angularDeflection)
+            } else if !closed, modelSize > 0, case .ellipse = curve, extent(points) > 5 * modelSize {
+                points = curve.sample(from: start, to: end, closed: false, forward: !r.bool(4), tolerance: tolerance, angle: options.angularDeflection)
+            }
             return .success(points)
         }
+    }
+
+    private func extent(_ points: [Vec3]) -> Double {
+        var low = Vec3(repeating: .infinity), high = Vec3(repeating: -.infinity)
+        for p in points {
+            low = pointwiseMin(low, p)
+            high = pointwiseMax(high, p)
+        }
+        return points.isEmpty ? 0 : length(high - low)
     }
 
     // MARK: Faces
