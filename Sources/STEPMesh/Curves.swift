@@ -310,3 +310,73 @@ struct BSplineCurve {
         points.append(pb)
     }
 }
+
+// MARK: Curves by parameter, for swept surfaces
+
+extension Curve {
+    /// The point at parameter t. Lines run by length, conics by angle, B-splines by their knots.
+    func point(at t: Double) -> Vec3 {
+        switch self {
+        case .line(let origin, let direction): origin + t * direction
+        case .circle(let f, let r): f.global(Vec3(r * cos(t), r * sin(t), 0))
+        case .ellipse(let f, let a, let b): f.global(Vec3(a * cos(t), b * sin(t), 0))
+        case .bspline(let c): c.point(c.isClosed ? c.wrap(t) : min(max(t, c.range.lowerBound), c.range.upperBound))
+        case .hyperbola(let f, let a, let b): f.global(Vec3(a * cosh(t), b * sinh(t), 0))
+        case .parabola(let f, let focal): f.global(Vec3(focal * t * t, 2 * focal * t, 0))
+        }
+    }
+
+    /// The parameter of the curve point nearest to p (exact for points on the curve).
+    func parameter(of p: Vec3) -> Double {
+        switch self {
+        case .line(let origin, let direction): return dot(p - origin, direction)
+        case .circle(let f, _):
+            let l = f.local(p)
+            return atan2(l.y, l.x)
+        case .ellipse(let f, let a, let b):
+            let l = f.local(p)
+            return atan2(l.y / b, l.x / a)
+        case .bspline(let c): return c.parameter(of: p)
+        case .hyperbola(let f, _, let b): return asinh(f.local(p).y / b)
+        case .parabola(let f, let focal): return f.local(p).y / (2 * focal)
+        }
+    }
+
+    /// The period of a closed curve.
+    var period: Double? {
+        switch self {
+        case .circle, .ellipse: 2 * .pi
+        case .bspline(let c): c.isClosed ? c.range.upperBound - c.range.lowerBound : nil
+        default: nil
+        }
+    }
+
+    /// The parameter range of a bounded curve.
+    var range: ClosedRange<Double>? {
+        switch self {
+        case .circle, .ellipse: 0...(2 * .pi)
+        case .bspline(let c): c.range
+        default: nil
+        }
+    }
+
+    /// A stretch of parameter over which the curve does not bend much, for sampling it.
+    var spanLength: Double {
+        switch self {
+        case .circle, .ellipse: .pi / 4
+        case .bspline(let c): (c.range.upperBound - c.range.lowerBound) / Double(max(1, c.distinctKnots.count - 1)) / Double(max(1, c.degree / 2))
+        default: .infinity
+        }
+    }
+}
+
+extension BSplineCurve {
+    func wrap(_ t: Double) -> Double {
+        let r = range
+        let length = r.upperBound - r.lowerBound
+        guard length > 0 else { return r.lowerBound }
+        var x = (t - r.lowerBound).truncatingRemainder(dividingBy: length)
+        if x < 0 { x += length }
+        return r.lowerBound + x
+    }
+}

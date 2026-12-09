@@ -80,7 +80,7 @@ static void measure(const std::string &root, const std::string &relative) {
                         emptyFaces++;
                         continue;
                     }
-                    double faceArea = 0;
+                    double faceArea = 0, faceFlux = 0;
                     for (int index = face.ElemLower(); index <= face.ElemUpper(); ++index) {
                         Poly_Triangle t = face.TriangleOriented(index);
                         int a, b, c;
@@ -89,6 +89,7 @@ static void measure(const std::string &root, const std::string &relative) {
                         gp_Vec ab(pa, pb), ac(pa, pc);
                         area += ab.Crossed(ac).Magnitude() / 2;
                         faceArea += ab.Crossed(ac).Magnitude() / 2;
+                        faceFlux += gp_Vec(pa.XYZ()).Dot(gp_Vec(pb.XYZ()).Crossed(gp_Vec(pc.XYZ()))) / 6;
                         volume += gp_Vec(pa.XYZ()).Dot(gp_Vec(pb.XYZ()).Crossed(gp_Vec(pc.XYZ()))) / 6;
                         for (const gp_Pnt &p : {pa, pb, pc}) {
                             double xyz[3] = {p.X(), p.Y(), p.Z()};
@@ -99,7 +100,7 @@ static void measure(const std::string &root, const std::string &relative) {
                         }
                         triangles++;
                     }
-                    if (getenv("OCCT_AREAS")) std::cerr << "area " << faceArea << std::endl;
+                    if (getenv("OCCT_AREAS")) std::cerr << "area " << faceArea << " flux " << faceFlux << std::endl;
                 }
             }
         }

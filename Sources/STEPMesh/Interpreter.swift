@@ -548,6 +548,19 @@ final class Interpreter {
         }
         let r = instance.records[0]
         switch r.name {
+        case "SURFACE_OF_LINEAR_EXTRUSION":
+            guard case .success(let curve) = curve(r.reference(1)), let vector = file.record(r.reference(2)),
+                  let d = direction(vector.reference(1)), let magnitude = vector.number(2), magnitude.isFinite, magnitude > 0,
+                  let swept = SweptSurface(curve: curve, sweep: .extrusion(direction: d * magnitude), budget: work) else {
+                return .failure(Unsupported("bad SURFACE_OF_LINEAR_EXTRUSION"))
+            }
+            return .success(.general(swept))
+        case "SURFACE_OF_REVOLUTION":
+            guard case .success(let curve) = curve(r.reference(1)), let axis = placement(r.reference(2)),
+                  let swept = SweptSurface(curve: curve, sweep: .revolution(origin: axis.origin, axis: axis.z), budget: work) else {
+                return .failure(Unsupported("bad SURFACE_OF_REVOLUTION"))
+            }
+            return .success(.general(swept))
         case "B_SPLINE_SURFACE_WITH_KNOTS":
             return bsplineSurface(uDegree: r.integer(1), vDegree: r.integer(2), grid: r.list(3), weights: nil,
                                   uMultiplicities: r.integers(8), vMultiplicities: r.integers(9), uKnots: r.numbers(10), vKnots: r.numbers(11))
@@ -604,7 +617,7 @@ final class Interpreter {
                                            uKnots: uKnots, vKnots: vKnots, budget: work) else {
             return .failure(Unsupported("bad B-spline surface"))
         }
-        return .success(.bspline(surface))
+        return .success(.general(surface))
     }
 
     /// The points of an edge from its first vertex to its second, cached per edge.
@@ -666,13 +679,14 @@ final class Interpreter {
         case .success(let mesh):
             faceCache[id] = mesh
             if Interpreter.debugAreas {
-                var area = 0.0
+                var area = 0.0, flux = 0.0
                 for k in stride(from: 0, to: mesh.indices.count, by: 3) {
                     let a = mesh.positions[mesh.indices[k]], b = mesh.positions[mesh.indices[k + 1]], c = mesh.positions[mesh.indices[k + 2]]
                     area += length(cross(b - a, c - a)) / 2
+                    flux += dot(a, cross(b, c)) / 6
                 }
                 let kind = file.record(file.record(id)?.reference(2))?.name ?? "?"
-                FileHandle.standardError.write("area #\(id) \(kind) \(area * lengthScale * lengthScale) triangles \(mesh.indices.count / 3)\n".data(using: .utf8)!)
+                FileHandle.standardError.write("area #\(id) \(kind) \(area * lengthScale * lengthScale) triangles \(mesh.indices.count / 3) flux \(flux * lengthScale * lengthScale * lengthScale)\n".data(using: .utf8)!)
             }
             return mesh
         case .failure(let reason):

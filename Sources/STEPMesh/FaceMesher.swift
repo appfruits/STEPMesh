@@ -84,7 +84,7 @@ struct FaceMesher {
         var ringIndices: [[Int]] = []
         var metric = surface.metric(for: rings.flatMap { $0.map(\.uv) })
         var gridSpacing: Vec2?
-        if case .bspline(let b) = surface, let spacing = bsplineSpacing(b, rings: rings, metric: metric) {
+        if case .general(let b) = surface, let spacing = generalSpacing(b, rings: rings, metric: metric) {
             // Triangulate where the spacing the surface needs is the same both ways: a thin
             // wire wants points close around it and far apart along it.
             // Stretched at most so far that the triangulation stays well conditioned.
@@ -203,7 +203,7 @@ struct FaceMesher {
                 outIndices.append(remap[i])
             }
         }
-        if case .bspline(let b) = surface, b.isExhausted {
+        if case .general(let b) = surface, b.isExhausted {
             return .failure(Unsupported("B-spline surface too costly"))
         }
         if outIndices.isEmpty && !isSliver { return .failure(Unsupported("face came out empty")) }
@@ -294,16 +294,15 @@ struct FaceMesher {
     /// The spacing in (u, v) a B-spline face needs each way: the arc a facet may span on a
     /// typical radius of curvature along u and along v, found between samples over the face.
     /// Nil where the face is flat both ways.
-    private func bsplineSpacing(_ b: BSplineSurface, rings: [[RingPoint]], metric: Vec2) -> Vec2? {
+    private func generalSpacing(_ b: ParametricSurface, rings: [[RingPoint]], metric: Vec2) -> Vec2? {
         var low = Vec2(repeating: .infinity), high = Vec2(repeating: -.infinity)
         for ring in rings { for p in ring { low = pointwiseMin(low, p.uv); high = pointwiseMax(high, p.uv) } }
         guard low.x < high.x, low.y < high.y else { return nil }
         // Two samples per knot span at least, so that a long coiled surface is not sampled
         // between its turns.
-        let uSpans = Double(b.uCount - b.uDegree) * min(1, (high.x - low.x) / (b.uRange.upperBound - b.uRange.lowerBound))
-        let vSpans = Double(b.vCount - b.vDegree) * min(1, (high.y - low.y) / (b.vRange.upperBound - b.vRange.lowerBound))
-        let nu = min(64, max(8, Int((uSpans * 2).rounded(.up))))
-        let nv = min(64, max(8, Int((vSpans * 2).rounded(.up))))
+        let spans = (high - low) / b.spanLength
+        let nu = spans.x.isFinite ? min(64, max(8, Int((spans.x * 2).rounded(.up)))) : 8
+        let nv = spans.y.isFinite ? min(64, max(8, Int((spans.y * 2).rounded(.up)))) : 8
         var points: [[Vec3]] = []
         var normals: [[Vec3]] = []
         for i in 0...nu {
@@ -424,7 +423,7 @@ struct FaceMesher {
             if let period = surface.vPeriod { vTurns[i] = unwrap(&rings[i], axis: 1, period: period) }
         }
         if trace {
-            if case .bspline(let b) = surface {
+            if case .general(let g) = surface, let b = g as? BSplineSurface {
                 FileHandle.standardError.write("  bspline u \(b.uRange) v \(b.vRange) periods \(String(describing: b.uPeriod)) \(String(describing: b.vPeriod)) poles \(b.poles.map(\.v)) swapped \(b.swapped)\n".data(using: .utf8)!)
                 for v in stride(from: b.vRange.lowerBound, through: b.vRange.upperBound, by: (b.vRange.upperBound - b.vRange.lowerBound) / 4) {
                     let row = stride(from: b.uRange.lowerBound, through: b.uRange.upperBound, by: (b.uRange.upperBound - b.uRange.lowerBound) / 4).map { b.point(Vec2($0, v)) }
@@ -501,11 +500,9 @@ struct FaceMesher {
         let pointAt: (Vec2) -> Vec3 = { uv in surface.point(swapped ? Vec2(uv.y, uv.x) : uv) }
         // On B-spline surfaces, lines through (u, v) start with two pieces per knot span crossed.
         let pieces: (Vec2, Vec2) -> Int = { a, b in
-            guard case .bspline(let s) = surface else { return 1 }
+            guard case .general(let s) = surface else { return 1 }
             let d = swapped ? Vec2(abs(b.y - a.y), abs(b.x - a.x)) : Vec2(abs(b.x - a.x), abs(b.y - a.y))
-            let spanU = (s.uRange.upperBound - s.uRange.lowerBound) / Double(s.uCount - s.uDegree)
-            let spanV = (s.vRange.upperBound - s.vRange.lowerBound) / Double(s.vCount - s.vDegree)
-            let n = 2 * (d.x / spanU + d.y / spanV)
+            let n = 2 * (d.x / s.spanLength.x + d.y / s.spanLength.y)
             return n.isFinite ? max(1, min(512, Int(n.rounded(.up)))) : 1
         }
         let wrapping = turns.indices.filter { abs(turns[$0]) > period / 2 }
@@ -658,8 +655,8 @@ struct FaceMesher {
         switch surface {
         case .sphere: corners = [Vec2(0, -.pi / 2), Vec2(2 * .pi, -.pi / 2), Vec2(2 * .pi, .pi / 2), Vec2(0, .pi / 2)]
         case .torus: corners = [Vec2(0, 0), Vec2(2 * .pi, 0), Vec2(2 * .pi, 2 * .pi), Vec2(0, 2 * .pi)]
-        case .bspline(let b):
-            let u = b.uRange, v = b.vRange
+        case .general(let b):
+            guard let (u, v) = b.domain else { return nil }
             corners = [Vec2(u.lowerBound, v.lowerBound), Vec2(u.upperBound, v.lowerBound), Vec2(u.upperBound, v.upperBound), Vec2(u.lowerBound, v.upperBound)]
         default: return nil
         }

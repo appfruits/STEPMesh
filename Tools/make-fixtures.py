@@ -199,10 +199,54 @@ def nurbs_cylinder(radius=5.0, height=20.0):
     return w.finish([side, bottom_face, top_face], "nurbs-cylinder")
 
 
+def revolved_cylinder(radius=5.0, height=20.0):
+    """A cylinder whose side is a line turned about the axis."""
+    w = Writer()
+    bottom, top = (0, 0, 0), (0, 0, height)
+    vb, vt = w.vertex((radius, 0, 0)), w.vertex((radius, 0, height))
+    cb = w.circle_edge(vb, bottom, (0, 0, 1), (1, 0, 0), radius)
+    ct = w.circle_edge(vt, top, (0, 0, 1), (1, 0, 0), radius)
+    vector = w.add(f"VECTOR('',{w.direction((0, 0, 1))},1.)")
+    line = w.add(f"LINE('',{w.point((radius, 0, 0))},{vector})")
+    axis = w.add(f"AXIS1_PLACEMENT('',{w.point((0, 0, 0))},{w.direction((0, 0, 1))})")
+    surface = w.add(f"SURFACE_OF_REVOLUTION('',{line},{axis})")
+    side = w.face([w.loop([(cb, True)]), w.loop([(ct, False)], outer=False)], surface)
+    bottom_face = w.face([w.loop([(cb, False)])], w.add(f"PLANE('',{w.placement(bottom, (0, 0, -1), (1, 0, 0))})"))
+    top_face = w.face([w.loop([(ct, True)])], w.add(f"PLANE('',{w.placement(top)})"))
+    return w.finish([side, bottom_face, top_face], "revolved-cylinder")
+
+
+def revolved_torus(major=10.0, minor=3.0):
+    """A whole torus: a circle beside the axis turned about it, a face without edges."""
+    w = Writer()
+    circle = w.add(f"CIRCLE('',{w.placement((major, 0, 0), (0, -1, 0), (1, 0, 0))},{minor:.6f})")
+    axis = w.add(f"AXIS1_PLACEMENT('',{w.point((0, 0, 0))},{w.direction((0, 0, 1))})")
+    surface = w.add(f"SURFACE_OF_REVOLUTION('',{circle},{axis})")
+    face = w.add(f"ADVANCED_FACE('',(),{surface},.T.)")
+    return w.finish([face], "revolved-torus")
+
+
+def extruded_cylinder(radius=5.0, height=20.0):
+    """A cylinder whose side is a circle swept straight up."""
+    w = Writer()
+    bottom, top = (0, 0, 0), (0, 0, height)
+    vb, vt = w.vertex((radius, 0, 0)), w.vertex((radius, 0, height))
+    cb = w.circle_edge(vb, bottom, (0, 0, 1), (1, 0, 0), radius)
+    ct = w.circle_edge(vt, top, (0, 0, 1), (1, 0, 0), radius)
+    circle = w.add(f"CIRCLE('',{w.placement(bottom)},{radius:.6f})")
+    vector = w.add(f"VECTOR('',{w.direction((0, 0, 1))},1.)")
+    surface = w.add(f"SURFACE_OF_LINEAR_EXTRUSION('',{circle},{vector})")
+    side = w.face([w.loop([(cb, True)]), w.loop([(ct, False)], outer=False)], surface)
+    bottom_face = w.face([w.loop([(cb, False)])], w.add(f"PLANE('',{w.placement(bottom, (0, 0, -1), (1, 0, 0))})"))
+    top_face = w.face([w.loop([(ct, True)])], w.add(f"PLANE('',{w.placement(top)})"))
+    return w.finish([side, bottom_face, top_face], "extruded-cylinder")
+
+
 os.makedirs(OUT, exist_ok=True)
 for name, text in [("cube.step", cube()), ("cylinder-seam.step", cylinder(True)), ("cylinder-two-circles.step", cylinder(False)),
                    ("hemisphere.step", hemisphere()), ("cone.step", cone()), ("torus.step", torus()),
-                   ("nurbs-cylinder.step", nurbs_cylinder())]:
+                   ("nurbs-cylinder.step", nurbs_cylinder()), ("revolved-cylinder.step", revolved_cylinder()),
+                   ("revolved-torus.step", revolved_torus()), ("extruded-cylinder.step", extruded_cylinder())]:
     with open(os.path.join(OUT, name), "w") as fh:
         fh.write(text)
     print("wrote", name)
