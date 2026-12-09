@@ -22,6 +22,10 @@ final class BSplineSurface {
     /// v values where a whole line of u collapses into one point.
     private(set) var poles: [(v: Double, point: Vec3)] = []
     let size: Double
+    /// The work left for the whole file, shared by its surfaces: a hostile file could otherwise
+    /// make projections and refinement run for a very long time.
+    let budget: WorkBudget
+    var isExhausted: Bool { budget.remaining <= 0 }
 
     var uRange: ClosedRange<Double> { uKnots[uDegree]...uKnots[uCount] }
     var vRange: ClosedRange<Double> { vKnots[vDegree]...vKnots[vCount] }
@@ -29,10 +33,11 @@ final class BSplineSurface {
     /// Builds the surface after checking everything about it: the input comes from files of
     /// unknown origin. Returns nil for anything inconsistent.
     init?(uDegree: Int, vDegree: Int, grid: [[Vec3]], weights: [[Double]]?,
-          uMultiplicities: [Int], vMultiplicities: [Int], uKnots: [Double], vKnots: [Double]) {
+          uMultiplicities: [Int], vMultiplicities: [Int], uKnots: [Double], vKnots: [Double], budget: WorkBudget) {
+        self.budget = budget
         let nu = grid.count
         guard nu > uDegree, let nv = grid.first?.count, nv > vDegree, uDegree >= 1, vDegree >= 1,
-              uDegree <= 32, vDegree <= 32, nu * nv <= 1_000_000, grid.allSatisfy({ $0.count == nv }) else { return nil }
+              uDegree <= 16, vDegree <= 16, nu * nv <= 1_000_000, grid.allSatisfy({ $0.count == nv }) else { return nil }
         guard let uExpanded = BSplineSurface.expand(uMultiplicities, uKnots, count: nu, degree: uDegree),
               let vExpanded = BSplineSurface.expand(vMultiplicities, vKnots, count: nv, degree: vDegree) else { return nil }
         var flat: [Vec3] = []
@@ -169,6 +174,8 @@ final class BSplineSurface {
     func point(_ uv: Vec2) -> Vec3 {
         let u = wrap(uv.x, uRange, uPeriod), v = wrap(uv.y, vRange, vPeriod)
         let p = uDegree, q = vDegree
+        budget.remaining -= (p + 1) * (q + 1)
+        if budget.remaining <= 0 { return points[0] }
         let su = BSplineSurface.span(u, uKnots, p, uCount)
         let sv = BSplineSurface.span(v, vKnots, q, vCount)
         return withUnsafeTemporaryAllocation(of: Double.self, capacity: 4 * (max(p, q) + 2)) { buffer in
@@ -229,6 +236,7 @@ final class BSplineSurface {
 
     /// The parameters of the surface point nearest to p, starting from `seed` if given.
     func parameters(_ p: Vec3, seed: Vec2? = nil) -> Vec2 {
+        if isExhausted { return seed ?? Vec2(uRange.lowerBound, vRange.lowerBound) }
         let tolerance = size * 1e-9
         if let seed {
             let result = newton(p, from: Vec2(wrap(seed.x, uRange, uPeriod), wrap(seed.y, vRange, vPeriod)))
@@ -239,7 +247,7 @@ final class BSplineSurface {
         // its neighbouring turn; the product is capped.
         var uSamples = max(8, (uCount - uDegree) * 3 + 1)
         var vSamples = max(8, (vCount - vDegree) * 3 + 1)
-        while uSamples * vSamples > 40_000 {
+        while uSamples * vSamples > 10_000 {
             if uSamples >= vSamples { uSamples = uSamples * 3 / 4 } else { vSamples = vSamples * 3 / 4 }
         }
         var best = Vec2(uRange.lowerBound, vRange.lowerBound)
@@ -293,4 +301,10 @@ final class BSplineSurface {
         }
         return uv
     }
+}
+
+/// Work a file may cause, counted in basis-function products.
+final class WorkBudget {
+    var remaining: Int
+    init(_ amount: Int) { remaining = amount }
 }

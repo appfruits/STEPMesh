@@ -203,6 +203,9 @@ struct FaceMesher {
                 outIndices.append(remap[i])
             }
         }
+        if case .bspline(let b) = surface, b.isExhausted {
+            return .failure(Unsupported("B-spline surface too costly"))
+        }
         if outIndices.isEmpty && !isSliver { return .failure(Unsupported("face came out empty")) }
         return .success(FaceMesh(positions: outPositions, normals: outNormals, indices: outIndices))
     }
@@ -243,13 +246,18 @@ struct FaceMesher {
                 high = pointwiseMax(high, a)
             }
         }
-        var columns = Int(((high.x - low.x) / wantedU).rounded(.up)), rows = Int(((high.y - low.y) / wantedV).rounded(.up))
-        if columns * rows > 4000 {
+        // Counted in floating point and bounded before any conversion: the input is untrusted.
+        var c = ((high.x - low.x) / wantedU).rounded(.up), r = ((high.y - low.y) / wantedV).rounded(.up)
+        guard c.isFinite, r.isFinite, c >= 2, r >= 2 else { return [] }
+        if c * r > 4000 {
             // Coarser than asked: refinement fills in where needed.
-            let f = (Double(columns * rows) / 4000).squareRoot()
-            columns = max(2, Int(Double(columns) / f))
-            rows = max(2, Int(Double(rows) / f))
+            let f = (c * r / 4000).squareRoot()
+            c = max(2, (c / f).rounded(.down))
+            r = max(2, (r / f).rounded(.down))
         }
+        var columns = Int(min(c, 4000)), rows = Int(min(r, 4000))
+        columns = max(columns, 2)
+        rows = max(rows, 2)
         let du = (high.x - low.x) / Double(columns), dv = (high.y - low.y) / Double(rows)
         // The edge-distance test costs cells × segments: skip the grid where that grows too
         // large; refining edges still follows the surface there.

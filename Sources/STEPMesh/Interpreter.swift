@@ -522,6 +522,8 @@ final class Interpreter {
     }
 
     private var surfaceCache: [Int: Result<Surface, Unsupported>] = [:]
+    /// About a few seconds of B-spline evaluation per file at most.
+    private let work = WorkBudget(3_000_000_000)
 
     func surface(_ id: Int?) -> Result<Surface, Unsupported> {
         guard let id else { return .failure(Unsupported("missing surface")) }
@@ -599,7 +601,7 @@ final class Interpreter {
         }
         guard let surface = BSplineSurface(uDegree: uDegree, vDegree: vDegree, grid: rows, weights: weights,
                                            uMultiplicities: uMultiplicities, vMultiplicities: vMultiplicities,
-                                           uKnots: uKnots, vKnots: vKnots) else {
+                                           uKnots: uKnots, vKnots: vKnots, budget: work) else {
             return .failure(Unsupported("bad B-spline surface"))
         }
         return .success(.bspline(surface))
