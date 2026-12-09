@@ -331,6 +331,7 @@ final class Interpreter {
             let from = placement(childItem)?.transform ?? .identity
             let to = placement(parentItem)?.transform ?? .identity
             let t = to.concatenating(from.inverse)
+            guard isRepresentation.contains(parentRep), isRepresentation.contains(childRep) else { continue }
             children[find(parentRep), default: []].append((find(childRep), t))
             isChild.insert(find(childRep))
         }
@@ -338,9 +339,13 @@ final class Interpreter {
         for rep in isRepresentation.sorted() { members[find(rep), default: []].append(rep) }
 
         var out: [(Int, Transform)] = []
-        // Instancing multiplies: cap the placements so a hostile file cannot make it explode.
+        // Instancing multiplies: count every visit against a budget, so a hostile file cannot
+        // make the walk explode even where it places nothing.
+        var visits = 0
         func visit(_ group: Int, _ transform: Transform, _ path: Set<Int>) {
-            guard !path.contains(group), path.count < 32, out.count < Interpreter.maximumPlacements else { return }
+            visits += 1
+            guard visits <= Interpreter.maximumPlacements, !path.contains(group), path.count < 32,
+                  out.count < Interpreter.maximumPlacements else { return }
             for rep in members[group] ?? [] { out.append((rep, transform)) }
             for (child, t) in children[group] ?? [] {
                 visit(child, transform.concatenating(t), path.union([group]))
@@ -354,8 +359,14 @@ final class Interpreter {
 
     // MARK: Shapes
 
+    /// Calls of collect and addShell left before the walk over shapes gives up.
+    private var shapeBudget = Interpreter.maximumPlacements * 4
+    /// Mapped representations on the current path, to break cycles.
+    private var mappedPath: Set<Int> = []
+
     private func collect(item: Int, transform: Transform, inherited: Colour?, jobs: inout [Job], depth: Int) {
-        guard depth < 16, jobs.count < Interpreter.maximumFaces, let instance = file[item], !instance.isComplex else { return }
+        shapeBudget -= 1
+        guard shapeBudget > 0, depth < 16, jobs.count < Interpreter.maximumFaces, let instance = file[item], !instance.isComplex else { return }
         let r = instance.records[0]
         let colour = colours[item] ?? inherited
         switch r.name {
@@ -375,6 +386,9 @@ final class Interpreter {
             let from = placement(map.reference(0))?.transform ?? .identity
             let to = placement(r.reference(2))?.transform ?? .identity
             let t = transform.concatenating(to).concatenating(from.inverse)
+            guard !mappedPath.contains(mapped) else { return }
+            mappedPath.insert(mapped)
+            defer { mappedPath.remove(mapped) }
             for sub in file.record(mapped)?.references(1) ?? [] {
                 collect(item: sub, transform: t, inherited: colour ?? colours[mapped], jobs: &jobs, depth: depth + 1)
             }
@@ -387,7 +401,8 @@ final class Interpreter {
     }
 
     private func addShell(_ id: Int?, transform: Transform, colour: Colour?, reversed: Bool, jobs: inout [Job], depth: Int = 0) {
-        guard depth < 8, jobs.count < Interpreter.maximumFaces, let id, let r = file.record(id) else { return }
+        shapeBudget -= 1
+        guard shapeBudget > 0, depth < 8, jobs.count < Interpreter.maximumFaces, let id, let r = file.record(id) else { return }
         let colour = colours[id] ?? colour
         switch r.name {
         case "CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET":

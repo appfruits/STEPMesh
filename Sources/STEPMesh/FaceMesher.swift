@@ -226,7 +226,10 @@ struct FaceMesher {
             }
         }
         let columns = Int(((high.x - low.x) / du).rounded(.up)), rows = Int(((high.y - low.y) / dv).rounded(.up))
-        guard columns >= 2, rows >= 2, columns * rows < 200_000 else { return [] }
+        // The edge-distance test costs cells × segments: skip the grid where that grows too
+        // large; refining edges still follows the surface there.
+        guard columns >= 2, rows >= 2, columns * rows < 200_000,
+              Double(columns) * Double(rows) * Double(segments.count) < 20_000_000 else { return [] }
         // Keep clear of the edges by a share of the spacing, measured with the metric.
         let margin = 0.45 * min(du * metric.x, dv * metric.y)
         var out: [Vec2] = []
