@@ -31,6 +31,7 @@ struct Triangulator {
         var b: Int
         var t: Double
         var refinement: Bool
+        var position = Vec2.zero
     }
 
     private var added: [Added] = []
@@ -42,10 +43,11 @@ struct Triangulator {
     /// into `added`, whose entries say where those points lie. Triangles are counter-clockwise.
     ///
     /// `refine`, if given, is asked about the edges of the triangles inside, with their end
-    /// points in the caller's coordinates; where it answers true a point is added at the middle
-    /// of the edge, until it is content. Such points also appear in `added`, at t = 0.5.
-    static func triangulate(points: [Vec2], rings: [[Int]], refine: ((Vec2, Vec2) -> Bool)? = nil) -> (triangles: [Int], added: [Added])? {
-        guard points.count >= 3 else { return nil }
+    /// points in the caller's coordinates; where it answers with a point, that point is added,
+    /// until it is content. Such points appear in `added` with `refinement` set, `t` = 0 and
+    /// `position` holding the point in the caller's coordinates.
+    static func triangulate(points: [Vec2], rings: [[Int]], refine: ((Vec2, Vec2) -> Vec2?)? = nil) -> (triangles: [Int], added: [Added])? {
+        guard points.count >= 3, points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
         var minP = Vec2(repeating: .infinity)
         var maxP = Vec2(repeating: -.infinity)
         for p in points {
@@ -113,17 +115,19 @@ struct Triangulator {
         if let refine {
             t.refine(inside: &inside, limit: max(20_000, 4 * n), refine)
             if t.failed { return nil }
+            // Refinement may stop part-way through a round: classify the final triangles.
+            inside = t.classify()
         }
         var out: [Int] = []
         let triangleCount = t.vertices.count / 3
         // Added points follow the three corners of the enclosing triangle; number them on from n.
         func outside(_ v: Int) -> Int { v < n ? v : v - 3 }
-        for tri in 0..<triangleCount where inside[tri] {
+        for tri in 0..<min(triangleCount, inside.count) where inside[tri] {
             let a = t.vertices[3 * tri], b = t.vertices[3 * tri + 1], c = t.vertices[3 * tri + 2]
             if (n..<(n + 3)).contains(a) || (n..<(n + 3)).contains(b) || (n..<(n + 3)).contains(c) { continue }
             out += [outside(a), outside(b), outside(c)]
         }
-        return (out, t.added.map { Added(a: outside($0.a), b: outside($0.b), t: $0.t, refinement: $0.refinement) })
+        return (out, t.added.map { Added(a: outside($0.a), b: outside($0.b), t: $0.t, refinement: $0.refinement, position: $0.position) })
     }
 
     /// Checks every neighbour link (for tests): returns a description of the first broken one.
@@ -205,12 +209,12 @@ struct Triangulator {
     // MARK: Insertion
 
     /// Adds points in the middle of inside edges the caller finds too long, round by round.
-    private mutating func refine(inside: inout [Bool], limit: Int, _ tooLong: (Vec2, Vec2) -> Bool) {
+    private mutating func refine(inside: inout [Bool], limit: Int, _ splitPoint: (Vec2, Vec2) -> Vec2?) {
         let corners = superStart..<(superStart + 3)
         var budget = limit
-        for _ in 0..<24 {
+        for _ in 0..<8 {
             var seen = Set<SIMD2<Int>>()
-            var splits: [(Int, Int)] = []
+            var splits: [(Int, Int, Vec2)] = []
             for tri in 0..<(vertices.count / 3) where inside[tri] {
                 for i in 0..<3 where !f(tri, i) {
                     let a = v(tri, i), b = v(tri, i + 1)
@@ -220,25 +224,27 @@ struct Triangulator {
                     seen.insert(key)
                     let pa = Vec2(px[a], py[a]) / scale + origin
                     let pb = Vec2(px[b], py[b]) / scale + origin
-                    if tooLong(pa, pb) { splits.append((a, b)) }
+                    if let m = splitPoint(pa, pb) { splits.append((a, b, m)) }
                 }
             }
+            if Interpreter.debug { FileHandle.standardError.write("  refine round: \(splits.count) splits, \(vertices.count / 3) triangles\n".data(using: .utf8)!) }
             if splits.isEmpty { return }
             var insertedAny = false
-            for (a, b) in splits {
+            for (a, b, m) in splits {
                 guard budget > 0 else { return }
                 let p = px.count
-                px.append((px[a] + px[b]) / 2)
-                py.append((py[a] + py[b]) / 2)
+                let local = (m - origin) * scale
+                guard local.x.isFinite, local.y.isFinite else { continue }
+                px.append(local.x)
+                py.append(local.y)
                 vertexTriangle.append(-1)
-                if insert(p, avoidFixed: true) == nil, vertexTriangle[p] >= 0 {
-                    added.append(Added(a: a, b: b, t: 0.5, refinement: true))
+                // Points that would land outside the region, or on its border, are left out.
+                if insert(p, avoidFixed: true, inside: inside) == nil, vertexTriangle[p] >= 0 {
                     insertedAny = true
                     budget -= 1
-                } else {
-                    // Not inserted: keep the numbering by marking the point as unused.
-                    added.append(Added(a: a, b: b, t: 0.5, refinement: true))
                 }
+                // Inserted or not, the point keeps its number.
+                added.append(Added(a: a, b: b, t: 0, refinement: true, position: m))
                 if failed { return }
             }
             if !insertedAny { return }
@@ -248,7 +254,7 @@ struct Triangulator {
 
     /// Inserts point p; returns the vertex it coincides with if it lands on one.
     /// With `avoidFixed`, a point that falls on a fixed edge is left out.
-    private mutating func insert(_ p: Int, avoidFixed: Bool = false) -> Int? {
+    private mutating func insert(_ p: Int, avoidFixed: Bool = false, inside: [Bool]? = nil) -> Int? {
         let x = px[p], y = py[p]
         var t = last
         var steps = 0
@@ -280,6 +286,7 @@ struct Triangulator {
             }
             break
         }
+        if let inside, t < inside.count, !inside[t] { return nil }
         // Coincides with a vertex?
         for i in 0..<3 {
             let w = v(t, i)

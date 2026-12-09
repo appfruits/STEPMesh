@@ -140,8 +140,42 @@ def cylinder(seam, radius=5.0, height=20.0):
     return w.finish([side, bottom_face, top_face], "cylinder-seam" if seam else "cylinder-two-circles")
 
 
+def hemisphere(radius=5.0):
+    """A dome: the upper half of a sphere, bounded by its equator, on a disc."""
+    w = Writer()
+    v = w.vertex((radius, 0, 0))
+    equator = w.circle_edge(v, (0, 0, 0), (0, 0, 1), (1, 0, 0), radius)
+    sphere = w.add(f"SPHERICAL_SURFACE('',{w.placement((0, 0, 0))},{radius:.6f})")
+    dome = w.face([w.loop([(equator, True)])], sphere)
+    disc = w.face([w.loop([(equator, False)])], w.add(f"PLANE('',{w.placement((0, 0, 0), (0, 0, -1), (1, 0, 0))})"))
+    return w.finish([dome, disc], "hemisphere")
+
+
+def cone(radius=5.0, height=10.0):
+    """A cone standing on a disc, its apex a vertex loop."""
+    w = Writer()
+    v = w.vertex((radius, 0, 0))
+    base = w.circle_edge(v, (0, 0, 0), (0, 0, 1), (1, 0, 0), radius)
+    apex = w.vertex((0, 0, height))
+    apex_loop = w.add(f"FACE_BOUND('',{w.add(f'VERTEX_LOOP({chr(39)}{chr(39)},{apex})')},.T.)")
+    semi_angle = -math.atan(radius / height)
+    surface = w.add(f"CONICAL_SURFACE('',{w.placement((0, 0, 0))},{radius:.6f},{semi_angle:.9f})")
+    side = w.face([w.loop([(base, True)]), apex_loop], surface)
+    disc = w.face([w.loop([(base, False)])], w.add(f"PLANE('',{w.placement((0, 0, 0), (0, 0, -1), (1, 0, 0))})"))
+    return w.finish([side, disc], "cone")
+
+
+def torus(major=10.0, minor=3.0):
+    """A whole torus: one face without edges."""
+    w = Writer()
+    surface = w.add(f"TOROIDAL_SURFACE('',{w.placement((0, 0, 0))},{major:.6f},{minor:.6f})")
+    face = w.add(f"ADVANCED_FACE('',(),{surface},.T.)")
+    return w.finish([face], "torus")
+
+
 os.makedirs(OUT, exist_ok=True)
-for name, text in [("cube.step", cube()), ("cylinder-seam.step", cylinder(True)), ("cylinder-two-circles.step", cylinder(False))]:
+for name, text in [("cube.step", cube()), ("cylinder-seam.step", cylinder(True)), ("cylinder-two-circles.step", cylinder(False)),
+                   ("hemisphere.step", hemisphere()), ("cone.step", cone()), ("torus.step", torus())]:
     with open(os.path.join(OUT, name), "w") as fh:
         fh.write(text)
     print("wrote", name)

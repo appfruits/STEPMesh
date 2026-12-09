@@ -5,7 +5,7 @@ turns their solids into coloured triangle meshes, ready for RealityKit, SceneKit
 
 - No dependencies beyond Foundation; no C++, no OpenCascade.
 - Reads assemblies, colours (per solid, shell or face, including transparency) and units.
-- Fast: about two and a half times faster than OpenCascade on the same files and tolerance.
+- Fast: about three times faster than OpenCascade on the same files and tolerance.
 - MIT licensed.
 
 STEPMesh was written for [Copper](https://copper-app.com), a viewer for KiCad and EAGLE boards
@@ -19,9 +19,9 @@ Early, and growing in stages. What it reads today:
 | | Supported | Planned |
 |---|---|---|
 | Shapes | `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `SHELL_BASED_SURFACE_MODEL`, `MAPPED_ITEM` | tessellated shapes (AP242) |
-| Surfaces | plane, cylinder | cone, sphere, torus; B-spline (rational too); surfaces of revolution and extrusion |
-| Curves | line, circle, ellipse, B-spline (rational too) | hyperbola, parabola |
-| Structure | assemblies (`NEXT_ASSEMBLY_USAGE_OCCURRENCE`), styles, length units | |
+| Surfaces | plane, cylinder, cone, sphere, torus | B-spline (rational too); surfaces of revolution and extrusion |
+| Curves | line, circle, ellipse, hyperbola, parabola, B-spline (rational too) | |
+| Structure | assemblies (`NEXT_ASSEMBLY_USAGE_OCCURRENCE`), styles, length and angle units | |
 
 Faces on surfaces it does not read yet are left out and counted in the report, so a file always
 comes back with what could be read.
@@ -34,13 +34,19 @@ The yardstick is the 3D library of [KiCad](https://www.kicad.org) 10.0.8: 7,256 
 | Stage | Adds | Files fully readable |
 |---|---|---|
 | 1 (done) | plane and cylinder; line, circle, ellipse, B-spline curves | 54.0 % |
-| 2 | cone, sphere, torus | about 74 % |
-| 3 | B-spline surfaces | about 88 % |
-| 4 | rational B-spline surfaces, surfaces of revolution and extrusion | about 99 % |
+| 2 (done) | cone, sphere, torus; hyperbola, parabola | 80.1 % |
+| 3 | B-spline surfaces | about 92 % |
+| 4 | rational B-spline surfaces, surfaces of revolution and extrusion | 100 % |
 
-Today 97.5 % of all faces in the library are meshed. For the 3,920 files read completely,
-STEPMesh's meshes match OpenCascade's: the surface area differs by 0.007 % in the median and
-by less than 1 % in all but one file (1.1 %). See `Tools/occt-reference` for the comparison.
+Today 98.9 % of all faces in the library are meshed. For the 5,813 files read completely,
+STEPMesh's meshes match OpenCascade's: the surface area differs by less than 1 % in 5,741
+files and by less than 2 % in all but three. In those three, OpenCascade is the one that is
+wrong: it leaves out the lid of two inductors and fills a hole in an LED's flange. STEPMesh
+makes slightly fewer triangles than OpenCascade (26.5 against 28.1 million) in about a third of
+the time. See `Tools/occt-reference` for the comparison.
+
+Files of unknown origin are safe to read: nesting, sizes and counts are limited, and broken
+geometry is reported per face instead of stopping the reader.
 
 ## Use
 

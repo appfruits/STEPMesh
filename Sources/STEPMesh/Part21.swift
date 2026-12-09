@@ -47,9 +47,22 @@ struct Record: Sendable {
     func integer(_ index: Int) -> Int? {
         switch self[index] {
         case .integer(let value): value
-        case .real(let value): Int(value)
+        case .real(let value): value.isFinite && abs(value) < 1e15 ? Int(value) : nil
         default: nil
         }
+    }
+
+    /// Whole numbers in a list; nil if any is missing, not whole or out of range.
+    func integers(_ index: Int) -> [Int]? {
+        var out: [Int] = []
+        for item in list(index) {
+            switch item {
+            case .integer(let value): out.append(value)
+            case .real(let value) where value.isFinite && abs(value) < 1e15 && value.rounded() == value: out.append(Int(value))
+            default: return nil
+            }
+        }
+        return out
     }
 
     func list(_ index: Int) -> [Parameter] {
@@ -119,6 +132,9 @@ enum Part21Error: Error, Equatable {
 struct Part21Parser {
     private let bytes: [UInt8]
     private var index = 0
+    /// How deeply lists may nest; deeper input is refused rather than overflowing the stack.
+    private var depth = 0
+    private static let maximumDepth = 200
 
     static func parse(_ data: Data) throws -> Part21File {
         var parser = Part21Parser(bytes: [UInt8](data))
@@ -190,6 +206,9 @@ struct Part21Parser {
 
     /// Reads `( a, b, ... )` starting at the opening bracket.
     private mutating func readList() throws -> [Parameter] {
+        depth += 1
+        defer { depth -= 1 }
+        guard depth <= Part21Parser.maximumDepth else { throw Part21Error.syntax(offset: index) }
         try expect(UInt8(ascii: "("))
         var items: [Parameter] = []
         skipSpace()

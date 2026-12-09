@@ -8,6 +8,8 @@ final class Interpreter {
 
     /// Millimetres per file length unit.
     private(set) var lengthScale = 1.0
+    /// Radians per file plane angle unit.
+    private(set) var angleScale = 1.0
     /// Chordal tolerance in file units.
     private(set) var tolerance = 0.01
 
@@ -20,6 +22,9 @@ final class Interpreter {
 
     /// Set STEPMESH_DEBUG=1 to have faces that fail named on standard error.
     static let debug = ProcessInfo.processInfo.environment["STEPMESH_DEBUG"] != nil
+    /// Limits against files that would make the work explode.
+    static let maximumPlacements = 100_000
+    static let maximumFaces = 5_000_000
     static let debugAreas = ProcessInfo.processInfo.environment["STEPMESH_AREAS"] != nil
 
     init(file: Part21File, options: MeshOptions) {
@@ -38,6 +43,7 @@ final class Interpreter {
 
     func run() -> STEPModel {
         lengthScale = findLengthScale()
+        angleScale = findAngleScale()
         findColours()
         tolerance = findTolerance()
 
@@ -98,6 +104,20 @@ final class Interpreter {
         return 1
     }
 
+    private func findAngleScale() -> Double {
+        for (_, instance) in file.instances where instance.isComplex && instance.has("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
+            for unit in instance.record("GLOBAL_UNIT_ASSIGNED_CONTEXT")?.references(0) ?? [] {
+                guard let u = file[unit], u.has("PLANE_ANGLE_UNIT") else { continue }
+                if let conversion = u.record("CONVERSION_BASED_UNIT"), let measure = file.record(conversion.reference(1)),
+                   let factor = measure.number(0), factor.isFinite, factor > 0 {
+                    return factor
+                }
+                return 1
+            }
+        }
+        return 1
+    }
+
     /// Millimetres in one of the given length unit, or nil if it is not a length unit.
     private func millimetres(lengthUnit id: Int, depth: Int = 0) -> Double? {
         guard depth < 4, let instance = file[id] else { return nil }
@@ -127,16 +147,41 @@ final class Interpreter {
     private func findTolerance() -> Double {
         var low = Vec3(repeating: .infinity)
         var high = Vec3(repeating: -.infinity)
-        for (_, instance) in file.instances where instance.name == "VERTEX_POINT" && !instance.isComplex {
-            if let p = point(instance.records[0].reference(1)) {
-                low = pointwiseMin(low, p)
-                high = pointwiseMax(high, p)
+        // The model's size from its vertices, as other meshers measure it; where those give no
+        // size (a sphere or torus without edges), from all its points, with radii widening the
+        // box around their centres.
+        var vertexLow = Vec3(repeating: .infinity)
+        var vertexHigh = Vec3(repeating: -.infinity)
+        for (id, instance) in file.instances where !instance.isComplex {
+            let r = instance.records[0]
+            switch r.name {
+            case "VERTEX_POINT":
+                if let p = point(id) {
+                    vertexLow = pointwiseMin(vertexLow, p)
+                    vertexHigh = pointwiseMax(vertexHigh, p)
+                }
+            case "CARTESIAN_POINT":
+                if let p = point(id) {
+                    low = pointwiseMin(low, p)
+                    high = pointwiseMax(high, p)
+                }
+            case "CIRCLE", "CYLINDRICAL_SURFACE", "SPHERICAL_SURFACE", "CONICAL_SURFACE", "TOROIDAL_SURFACE":
+                if let centre = placement(r.reference(1))?.origin, let radius = r.number(2), radius.isFinite, radius > 0 {
+                    let extra = r.name == "TOROIDAL_SURFACE" ? (r.number(3) ?? 0) : 0
+                    let reach = Vec3(repeating: radius + (extra.isFinite ? abs(extra) : 0))
+                    low = pointwiseMin(low, centre - reach)
+                    high = pointwiseMax(high, centre + reach)
+                }
+            default:
+                break
             }
         }
-        if let absolute = options.absoluteDeflection { return absolute / lengthScale }
+        if let absolute = options.absoluteDeflection, absolute > 0 { return absolute / lengthScale }
         guard low.x <= high.x else { return 0.01 / lengthScale }
-        let diagonal = max(length(high - low), 1e-9)
-        return max(diagonal * options.relativeDeflection, 1e-9)
+        // Never finer than a micrometre: a tolerance of nothing would cut curves without end.
+        let vertexDiagonal = vertexLow.x <= vertexHigh.x ? length(vertexHigh - vertexLow) : 0
+        let diagonal = vertexDiagonal > 0 ? vertexDiagonal : length(high - low)
+        return max(diagonal * options.relativeDeflection, 0.001 / lengthScale)
     }
 
     // MARK: Colours
@@ -293,8 +338,9 @@ final class Interpreter {
         for rep in isRepresentation.sorted() { members[find(rep), default: []].append(rep) }
 
         var out: [(Int, Transform)] = []
+        // Instancing multiplies: cap the placements so a hostile file cannot make it explode.
         func visit(_ group: Int, _ transform: Transform, _ path: Set<Int>) {
-            guard !path.contains(group), path.count < 32 else { return }
+            guard !path.contains(group), path.count < 32, out.count < Interpreter.maximumPlacements else { return }
             for rep in members[group] ?? [] { out.append((rep, transform)) }
             for (child, t) in children[group] ?? [] {
                 visit(child, transform.concatenating(t), path.union([group]))
@@ -309,7 +355,7 @@ final class Interpreter {
     // MARK: Shapes
 
     private func collect(item: Int, transform: Transform, inherited: Colour?, jobs: inout [Job], depth: Int) {
-        guard depth < 16, let instance = file[item], !instance.isComplex else { return }
+        guard depth < 16, jobs.count < Interpreter.maximumFaces, let instance = file[item], !instance.isComplex else { return }
         let r = instance.records[0]
         let colour = colours[item] ?? inherited
         switch r.name {
@@ -340,17 +386,17 @@ final class Interpreter {
         }
     }
 
-    private func addShell(_ id: Int?, transform: Transform, colour: Colour?, reversed: Bool, jobs: inout [Job]) {
-        guard let id, let r = file.record(id) else { return }
+    private func addShell(_ id: Int?, transform: Transform, colour: Colour?, reversed: Bool, jobs: inout [Job], depth: Int = 0) {
+        guard depth < 8, jobs.count < Interpreter.maximumFaces, let id, let r = file.record(id) else { return }
         let colour = colours[id] ?? colour
         switch r.name {
         case "CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET":
-            for face in r.references(1) {
+            for face in r.references(1) where jobs.count < Interpreter.maximumFaces {
                 jobs.append(Job(face: face, transform: transform, colour: colours[face] ?? colour, reversed: reversed))
             }
         case "ORIENTED_CLOSED_SHELL", "ORIENTED_OPEN_SHELL":
             let forward = r.bool(3)
-            addShell(r.reference(2), transform: transform, colour: colour, reversed: reversed != !forward, jobs: &jobs)
+            addShell(r.reference(2), transform: transform, colour: colour, reversed: reversed != !forward, jobs: &jobs, depth: depth + 1)
         default:
             report.unsupportedShapes[r.name, default: 0] += 1
         }
@@ -369,11 +415,14 @@ final class Interpreter {
             guard c.count >= 2 else { return nil }
             p = Vec3(c[0], c[1], c.count > 2 ? c[2] : 0)
         case "VERTEX_POINT":
-            guard let q = point(r.reference(1)) else { return nil }
-            p = q
+            guard let inner = file.record(r.reference(1)), inner.name == "CARTESIAN_POINT" else { return nil }
+            let c = inner.numbers(1)
+            guard c.count >= 2 else { return nil }
+            p = Vec3(c[0], c[1], c.count > 2 ? c[2] : 0)
         default:
             return nil
         }
+        guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return nil }
         pointCache[id] = p
         return p
     }
@@ -382,7 +431,9 @@ final class Interpreter {
         guard let r = file.record(id), r.name == "DIRECTION" else { return nil }
         let c = r.numbers(1)
         guard c.count >= 2 else { return nil }
-        return normalized(Vec3(c[0], c[1], c.count > 2 ? c[2] : 0))
+        let d = Vec3(c[0], c[1], c.count > 2 ? c[2] : 0)
+        guard d.x.isFinite, d.y.isFinite, d.z.isFinite, length(d) > 0 else { return nil }
+        return normalized(d)
     }
 
     func placement(_ id: Int?) -> Frame? {
@@ -400,7 +451,8 @@ final class Interpreter {
     }
 
     /// The curve of an edge, or the reason it cannot be had.
-    func curve(_ id: Int?) -> Result<Curve, Unsupported> {
+    func curve(_ id: Int?, depth: Int = 0) -> Result<Curve, Unsupported> {
+        guard depth < 8 else { return .failure(Unsupported("curve nested too deeply")) }
         guard let id, let instance = file[id] else { return .failure(Unsupported("missing curve")) }
         if instance.isComplex {
             guard instance.has("B_SPLINE_CURVE_WITH_KNOTS"), let b = instance.record("B_SPLINE_CURVE"),
@@ -408,7 +460,7 @@ final class Interpreter {
                 return .failure(Unsupported("curve " + instance.records.map(\.name).joined(separator: "+")))
             }
             let weights = instance.record("RATIONAL_B_SPLINE_CURVE")?.numbers(0)
-            return bspline(degree: b.integer(0), points: b.references(1), weights: weights, multiplicities: k.numbers(0), knots: k.numbers(1))
+            return bspline(degree: b.integer(0), points: b.references(1), weights: weights, multiplicities: k.integers(0), knots: k.numbers(1))
         }
         let r = instance.records[0]
         switch r.name {
@@ -417,26 +469,34 @@ final class Interpreter {
                   let d = direction(vector.reference(1)) else { return .failure(Unsupported("bad LINE")) }
             return .success(.line(origin: origin, direction: d))
         case "CIRCLE":
-            guard let frame = placement(r.reference(1)), let radius = r.number(2) else { return .failure(Unsupported("bad CIRCLE")) }
+            guard let frame = placement(r.reference(1)), let radius = r.number(2), radius.isFinite, radius > 0 else { return .failure(Unsupported("bad CIRCLE")) }
             return .success(.circle(frame, radius: radius))
         case "ELLIPSE":
-            guard let frame = placement(r.reference(1)), let a = r.number(2), let b = r.number(3) else { return .failure(Unsupported("bad ELLIPSE")) }
+            guard let frame = placement(r.reference(1)), let a = r.number(2), let b = r.number(3), a.isFinite, b.isFinite, a > 0, b > 0 else { return .failure(Unsupported("bad ELLIPSE")) }
             return .success(.ellipse(frame, a: a, b: b))
+        case "HYPERBOLA":
+            guard let frame = placement(r.reference(1)), let a = r.number(2), let b = r.number(3), a.isFinite, b.isFinite, a > 0, b > 0 else {
+                return .failure(Unsupported("bad HYPERBOLA"))
+            }
+            return .success(.hyperbola(frame, a: a, b: b))
+        case "PARABOLA":
+            guard let frame = placement(r.reference(1)), let focal = r.number(2), focal.isFinite, focal != 0 else {
+                return .failure(Unsupported("bad PARABOLA"))
+            }
+            return .success(.parabola(frame, focal: focal))
         case "B_SPLINE_CURVE_WITH_KNOTS":
-            return bspline(degree: r.integer(1), points: r.references(2), weights: nil, multiplicities: r.numbers(6), knots: r.numbers(7))
-        case "SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE", "BOUNDED_SURFACE_CURVE":
-            return curve(r.reference(1))
-        case "TRIMMED_CURVE":
-            return curve(r.reference(1))
+            return bspline(degree: r.integer(1), points: r.references(2), weights: nil, multiplicities: r.integers(6), knots: r.numbers(7))
+        case "SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE", "BOUNDED_SURFACE_CURVE", "TRIMMED_CURVE":
+            return curve(r.reference(1), depth: depth + 1)
         default:
             return .failure(Unsupported("curve \(r.name)"))
         }
     }
 
-    private func bspline(degree: Int?, points ids: [Int], weights: [Double]?, multiplicities: [Double], knots: [Double]) -> Result<Curve, Unsupported> {
+    private func bspline(degree: Int?, points ids: [Int], weights: [Double]?, multiplicities: [Int]?, knots: [Double]) -> Result<Curve, Unsupported> {
         let points = ids.compactMap { point($0) }
-        guard let degree, points.count == ids.count,
-              let curve = BSplineCurve(degree: degree, points: points, weights: weights, multiplicities: multiplicities.map { Int($0) }, knots: knots)
+        guard let degree, let multiplicities, points.count == ids.count,
+              let curve = BSplineCurve(degree: degree, points: points, weights: weights, multiplicities: multiplicities, knots: knots)
         else { return .failure(Unsupported("bad B-spline curve")) }
         return .success(.bspline(curve))
     }
@@ -452,10 +512,30 @@ final class Interpreter {
             guard let frame = placement(r.reference(1)) else { return .failure(Unsupported("bad PLANE")) }
             return .success(.plane(frame))
         case "CYLINDRICAL_SURFACE":
-            guard let frame = placement(r.reference(1)), let radius = r.number(2), radius > 0 else {
+            guard let frame = placement(r.reference(1)), let radius = r.number(2), radius.isFinite, radius > 0 else {
                 return .failure(Unsupported("bad CYLINDRICAL_SURFACE"))
             }
             return .success(.cylinder(frame, radius: radius))
+        case "CONICAL_SURFACE":
+            guard let frame = placement(r.reference(1)), let radius = r.number(2), let angle = r.number(3),
+                  radius.isFinite, radius >= 0, angle.isFinite else {
+                return .failure(Unsupported("bad CONICAL_SURFACE"))
+            }
+            let t = tan(angle * angleScale)
+            guard t.isFinite, abs(t) < 1e6, radius > 0 || abs(t) > 1e-12 else { return .failure(Unsupported("bad CONICAL_SURFACE")) }
+            return .success(.cone(frame, radius: radius, tanAngle: t))
+        case "SPHERICAL_SURFACE":
+            guard let frame = placement(r.reference(1)), let radius = r.number(2), radius.isFinite, radius > 0 else {
+                return .failure(Unsupported("bad SPHERICAL_SURFACE"))
+            }
+            return .success(.sphere(frame, radius: radius))
+        case "TOROIDAL_SURFACE":
+            guard let frame = placement(r.reference(1)), let major = r.number(2), let minor = r.number(3),
+                  major.isFinite, minor.isFinite, major >= 0, minor > 0 else {
+                return .failure(Unsupported("bad TOROIDAL_SURFACE"))
+            }
+            if major < minor { return .failure(Unsupported("surface TOROIDAL_SURFACE (self-intersecting)")) }
+            return .success(.torus(frame, major: major, minor: minor))
         default:
             return .failure(Unsupported("surface \(r.name)"))
         }
@@ -510,7 +590,7 @@ final class Interpreter {
                     area += length(cross(b - a, c - a)) / 2
                 }
                 let kind = file.record(file.record(id)?.reference(2))?.name ?? "?"
-                FileHandle.standardError.write("area #\(id) \(kind) \(area * lengthScale * lengthScale)\n".data(using: .utf8)!)
+                FileHandle.standardError.write("area #\(id) \(kind) \(area * lengthScale * lengthScale) triangles \(mesh.indices.count / 3)\n".data(using: .utf8)!)
             }
             return mesh
         case .failure(let reason):

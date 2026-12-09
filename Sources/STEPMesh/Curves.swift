@@ -6,6 +6,10 @@ enum Curve {
     case circle(Frame, radius: Double)
     case ellipse(Frame, a: Double, b: Double)
     case bspline(BSplineCurve)
+    /// a·cosh t along x, b·sinh t along y.
+    case hyperbola(Frame, a: Double, b: Double)
+    /// focal·t² along x, 2·focal·t along y.
+    case parabola(Frame, focal: Double)
 
     /// Points along the curve from one vertex to the other, both included and exact.
     /// `forward` says whether the edge runs with the curve's own direction.
@@ -19,7 +23,40 @@ enum Curve {
             return sampleConic(frame: frame, a: a, b: b, start: start, end: end, closed: closed, forward: forward, tolerance: tolerance, maxAngle: maxAngle)
         case .bspline(let curve):
             return curve.sample(from: start, to: end, closed: closed, forward: forward, tolerance: tolerance, maxAngle: maxAngle)
+        case .hyperbola(let f, let a, let b):
+            let parameter = { (p: Vec3) in asinh(f.local(p).y / b) }
+            return sampleOpen(from: start, to: end, t0: parameter(start), t1: parameter(end), tolerance: tolerance, maxAngle: maxAngle) {
+                f.global(Vec3(a * cosh($0), b * sinh($0), 0))
+            }
+        case .parabola(let f, let focal):
+            let parameter = { (p: Vec3) in f.local(p).y / (2 * focal) }
+            return sampleOpen(from: start, to: end, t0: parameter(start), t1: parameter(end), tolerance: tolerance, maxAngle: maxAngle) {
+                f.global(Vec3(focal * $0 * $0, 2 * focal * $0, 0))
+            }
         }
+    }
+
+    /// Samples an open curve between two parameters, splitting until within tolerance.
+    private func sampleOpen(from start: Vec3, to end: Vec3, t0: Double, t1: Double, tolerance: Double, maxAngle: Double,
+                            point: (Double) -> Vec3) -> [Vec3] {
+        guard t0.isFinite, t1.isFinite else { return [start, end] }
+        var out: [Vec3] = [start]
+        func split(_ ta: Double, _ pa: Vec3, _ tb: Double, _ pb: Vec3, _ depth: Int) {
+            let tm = (ta + tb) / 2
+            let pm = point(tm)
+            let chord = pb - pa
+            let l = length(chord)
+            let deviation = l > 0 ? length(pm - pa - dot(pm - pa, chord) / (l * l) * chord) : distance(pm, pa)
+            let turn = acos(max(-1, min(1, dot(normalized(pm - pa), normalized(pb - pm))))) * 2
+            if depth < 12 && (depth < 3 || deviation > tolerance || (turn > maxAngle && l > tolerance)) {
+                split(ta, pa, tm, pm, depth + 1)
+                out.append(pm)
+                split(tm, pm, tb, pb, depth + 1)
+            }
+        }
+        split(t0, start, t1, end, 0)
+        out.append(end)
+        return out
     }
 
     private func sampleConic(frame: Frame, a: Double, b: Double, start: Vec3, end: Vec3, closed: Bool, forward: Bool, tolerance: Double, maxAngle: Double) -> [Vec3] {
@@ -53,8 +90,9 @@ func conicSegments(sweep: Double, radius: Double, tolerance: Double, maxAngle: D
     if radius > tolerance {
         step = min(step, 2 * acos(max(-1, 1 - tolerance / radius)))
     }
-    let n = Int((sweep / max(step, 1e-3)).rounded(.up))
-    return min(max(n, closed ? 3 : 1), 4096)
+    let count = (sweep / max(step, 1e-3)).rounded(.up)
+    guard count.isFinite else { return closed ? 3 : 1 }
+    return min(max(Int(min(count, 4096)), closed ? 3 : 1), 4096)
 }
 
 /// A B-spline curve, rational or not.
@@ -66,12 +104,25 @@ struct BSplineCurve {
     var knots: [Double]
 
     init?(degree: Int, points: [Vec3], weights: [Double]?, multiplicities: [Int], knots: [Double]) {
-        var expanded: [Double] = []
-        for (m, k) in zip(multiplicities, knots) {
-            expanded.append(contentsOf: repeatElement(k, count: max(m, 0)))
+        // Check everything before expanding: the input comes from files of unknown origin.
+        guard degree >= 1, degree <= 32, points.count > degree, multiplicities.count == knots.count else { return nil }
+        let expected = points.count + degree + 1
+        var total = 0
+        for m in multiplicities {
+            guard m >= 1, m <= degree + 1 else { return nil }
+            total += m
+            if total > expected { return nil }
         }
-        guard degree >= 1, points.count > degree, expanded.count == points.count + degree + 1 else { return nil }
-        if let weights, weights.count != points.count { return nil }
+        guard total == expected else { return nil }
+        guard knots.allSatisfy(\.isFinite), zip(knots, knots.dropFirst()).allSatisfy({ $0 <= $1 }) else { return nil }
+        guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return nil }
+        if let weights, weights.count != points.count || !weights.allSatisfy({ $0.isFinite && $0 > 0 }) { return nil }
+        var expanded: [Double] = []
+        expanded.reserveCapacity(expected)
+        for (m, k) in zip(multiplicities, knots) {
+            expanded.append(contentsOf: repeatElement(k, count: m))
+        }
+        guard expanded[degree] < expanded[points.count] else { return nil }
         self.degree = degree
         self.points = points
         self.weights = weights
@@ -199,6 +250,11 @@ struct BSplineCurve {
         }
         ts.append(high)
         ts.sort()
+        if degree > 1 && ts.count > 33 {
+            // Many short spans: start from about 32 of them and let the tolerance decide the rest.
+            let step = Double(ts.count - 1) / 32
+            ts = (0...32).map { ts[min(ts.count - 1, Int((Double($0) * step).rounded()))] }
+        }
         var params: [Double] = [ts[0]]
         var pts: [Vec3] = [point(wrapped(ts[0]))]
         for i in 1..<ts.count {
@@ -206,7 +262,7 @@ struct BSplineCurve {
             let b = ts[i]
             let pa = pts[pts.count - 1]
             let pb = point(wrapped(b))
-            let initial = degree == 1 ? 1 : max(2, degree)
+            let initial = degree == 1 ? 1 : (ts.count > 8 ? 2 : max(2, degree))
             var prevT = a
             var prevP = pa
             for j in 1...initial {
