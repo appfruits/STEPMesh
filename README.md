@@ -87,6 +87,12 @@ swift run -c release steptool survey <folder> -o out.jsonl # read every file bel
 `STEPMESH_DEBUG=1` names faces that could not be meshed, with the reason; `STEPMESH_TRACE_FACE=<id>`
 traces how one face is mapped and triangulated.
 
+## Quick Look for Finder
+
+`Examples/QuickLook` is a Quick Look extension for macOS built on STEPMesh: press Space on a
+STEP file in Finder to turn it around in 3D, and see the models themselves as Finder's icons.
+See its [README](Examples/QuickLook/README.md) to build and install it.
+
 ## How it works
 
 1. `Part21.swift` parses the exchange structure into records.

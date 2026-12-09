@@ -1,0 +1,5 @@
+Config/Local.xcconfig
+
+# The repository ignores generated Xcode projects; this one is written by hand.
+!STEPQuickLook.xcodeproj/
+xcuserdata/

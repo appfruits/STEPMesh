@@ -1,0 +1,9 @@
+// Settings shared by the app and its extensions.
+//
+// To build and run it yourself, copy Local.example.xcconfig to Local.xcconfig and put your
+// own team and bundle identifier prefix there. Local.xcconfig is not in git.
+
+BUNDLE_ID_PREFIX = com.appfruits
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"
