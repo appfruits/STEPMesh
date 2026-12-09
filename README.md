@@ -35,7 +35,7 @@ The yardstick is the 3D library of [KiCad](https://www.kicad.org) 10.0.8: 7,256 
 |---|---|---|
 | 1 (done) | plane and cylinder; line, circle, ellipse, B-spline curves | 54.0 % |
 | 2 (done) | cone, sphere, torus; hyperbola, parabola | 80.1 % |
-| 3 | B-spline surfaces | about 92 % |
+| 3 | B-spline surfaces | about 89.5 % |
 | 4 | rational B-spline surfaces, surfaces of revolution and extrusion | 100 % |
 
 Today 98.9 % of all faces in the library are meshed. For the 5,813 files read completely,
